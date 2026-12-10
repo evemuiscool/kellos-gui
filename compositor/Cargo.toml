@@ -1,0 +1,15 @@
+[package]
+name = "compositor"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# A window on the host's own desktop, for development (winit + softbuffer).
+host = ["dep:winit", "dep:softbuffer"]
+
+[dependencies]
+libc.workspace = true
+proto.workspace = true
+gfx.workspace = true
+winit = { version = "0.30", optional = true }
+softbuffer = { version = "0.4", optional = true }

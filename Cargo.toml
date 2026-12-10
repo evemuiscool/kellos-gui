@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["proto", "gfx", "client", "compositor", "apps/demo"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+libc = "0.2"
+proto = { path = "proto" }
+gfx = { path = "gfx" }
+client = { path = "client" }
+
+[profile.release]
+debug = 1

@@ -1,0 +1,155 @@
+//! The rust-os GUI compositor (display server).
+//!
+//!   compositor [--backend fb|headless|host] [--fb /dev/fb0] [--size WxH]
+//!              [--script FILE] [--exec PROGRAM]...
+//!
+//! fb (default): /dev/fb0 and /dev/input/event*. headless: no screen (scripts,
+//! screenshots). host: a window on the host desktop (built with --features host).
+//! --exec starts a client once the socket is up (repeatable). Clients find the socket
+//! through $GUI_SOCKET (set for the programs started here) or at /tmp/gui-0.
+//! Ctrl+Alt+Backspace quits.
+mod backend;
+mod comp;
+mod keymap;
+mod script;
+
+use backend::Backend;
+use comp::Comp;
+use proto::Socket;
+use std::os::fd::AsRawFd;
+use std::time::Duration;
+
+struct Opts { backend: String, fb: String, size: (i32, i32), script: Option<String>, exec: Vec<String> }
+
+fn usage() -> ! {
+    eprintln!("usage: compositor [--backend fb|headless|host] [--fb DEV] [--size WxH] [--script FILE] [--exec PROGRAM]...");
+    std::process::exit(2);
+}
+
+fn parse() -> Opts {
+    let mut o = Opts { backend: "fb".into(), fb: "/dev/fb0".into(), size: (1280, 800), script: None, exec: Vec::new() };
+    let mut a = std::env::args().skip(1);
+    while let Some(arg) = a.next() {
+        let mut val = || a.next().unwrap_or_else(|| usage());
+        match arg.as_str() {
+            "--backend" => o.backend = val(),
+            "--fb" => o.fb = val(),
+            "--size" => {
+                let v = val();
+                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+                o.size = (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()));
+            }
+            "--script" => o.script = Some(val()),
+            "--exec" => o.exec.push(val()),
+            _ => usage(),
+        }
+    }
+    o
+}
+
+fn spawn(argv: &[String]) {
+    if argv.is_empty() { return; }
+    match std::process::Command::new(&argv[0]).args(&argv[1..]).spawn() {
+        Ok(c) => eprintln!("compositor: started {} (pid {})", argv[0], c.id()),
+        Err(e) => eprintln!("compositor: can't start {}: {}", argv[0], e),
+    }
+}
+
+fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
+    let path = proto::socket_path();
+    let listener = Socket::listen(&path)?;
+    std::env::set_var("GUI_SOCKET", &path);
+    let (w, h) = be.size();
+    let mut comp = Comp::new(w, h);
+    eprintln!("compositor: {}x{}, listening on {}", w, h, path);
+    let mut script = match &o.script { Some(p) => Some(script::Script::load(p)?), None => None };
+    for e in &o.exec { spawn(&e.split_whitespace().map(String::from).collect::<Vec<_>>()); }
+    let mut inputs = Vec::new();
+    let mut actions = Vec::new();
+    // The script's first step runs right away.
+    let mut script_wait: Option<Duration> = script.as_ref().map(|_| Duration::ZERO);
+    loop {
+        let r = comp.render();
+        if !r.is_empty() { be.present(comp.frame(), &r); }
+        // Children that exited (clients we started).
+        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+
+        let clients = comp.client_fds();
+        let bfds = be.fds();
+        let mut pfds: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd()).chain(clients.iter().map(|c| c.1)).chain(bfds.iter().copied())
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        let timeout = [be.timeout(), script_wait].into_iter().flatten().min();
+        let ms = timeout.map_or(-1, |d| d.as_millis().min(60_000) as i32);
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, ms) };
+        if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ready = |i: usize| n > 0 && pfds[i].revents != 0;
+        if ready(0) {
+            match listener.accept() {
+                Ok(s) => { comp.add_client(s); }
+                Err(e) => eprintln!("compositor: accept: {}", e),
+            }
+        }
+        for (i, &(key, _)) in clients.iter().enumerate() {
+            if ready(1 + i) { comp.client_readable(key); }
+        }
+        be.input(&mut inputs);
+        for i in inputs.drain(..) { comp.input(i); }
+        if let Some(s) = script.as_mut() {
+            script_wait = s.step(&comp, &mut actions);
+            for a in actions.drain(..) {
+                match a {
+                    script::Action::Input(i) => comp.input(i),
+                    script::Action::Spawn(argv) => spawn(&argv),
+                    script::Action::Screenshot(p) => {
+                        let r = comp.render();
+                        if !r.is_empty() { be.present(comp.frame(), &r); }
+                        match comp.screenshot(&p) {
+                            Ok(()) => eprintln!("compositor: screenshot {}", p),
+                            Err(e) => eprintln!("compositor: screenshot {}: {}", p, e),
+                        }
+                    }
+                }
+            }
+            if s.done() && script_wait.is_none() { script = None; }
+        }
+        comp.reap_dead();
+        if comp.quit { break; }
+    }
+    let _ = std::fs::remove_file(&path);
+    eprintln!("compositor: bye");
+    Ok(())
+}
+
+fn main() {
+    let o = parse();
+    // The console must come back even if we crash.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| { backend::fb::restore_console(); hook(i) }));
+    // A client dying mid-send must not kill us.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let r = match o.backend.as_str() {
+        "fb" => backend::fb::Fb::open(&o.fb).and_then(|fb| run(Box::new(fb), o)),
+        "headless" => {
+            let (w, h) = o.size;
+            run(Box::new(backend::headless::Headless { width: w, height: h }), o)
+        }
+        #[cfg(feature = "host")]
+        "host" => {
+            let (w, h) = o.size;
+            backend::host::main(w, h, move |be| {
+                if let Err(e) = run(be, o) { eprintln!("compositor: {}", e); }
+            });
+            Ok(())
+        }
+        b => {
+            eprintln!("compositor: unknown backend {} (host needs --features host)", b);
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("compositor: {}", e);
+        std::process::exit(1);
+    }
+}

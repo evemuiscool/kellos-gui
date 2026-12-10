@@ -1,0 +1,31 @@
+# Two demo windows; click, type, drag, close. Screenshots along the way.
+spawn target/debug/demo 2
+wait_windows 2
+sleep 200
+screenshot target/shot1.ppm
+# Demo 2 (on top, at 80,104): click Red (content 12..100 x 56..84).
+move 120 175
+click
+sleep 100
+# Type into it (focused).
+type Hello, rust-os!
+sleep 100
+screenshot target/shot2.ppm
+# Drag Demo 2 by its title bar 300 px right, 150 down.
+move 200 92
+down
+rmove 150 75
+rmove 150 75
+up
+sleep 100
+# Click Demo 1 (at 48,72) to raise it.
+move 100 200
+click
+sleep 100
+screenshot target/shot3.ppm
+# Close Demo 1 with its close button (top right of its title bar).
+move 457 60
+click
+sleep 200
+screenshot target/shot4.ppm
+quit
