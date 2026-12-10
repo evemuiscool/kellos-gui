@@ -10,7 +10,8 @@ gfx/         rectangles, a canvas, the Terminus 8x16 font
 client/      what apps use: Connection, Window, events; ui.rs: buttons, labels, text fields
 compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
-tools/       ppm2png.py (screenshots), build-rustos.sh (static binaries for rust-os)
+tools/       ppm2png.py (screenshots), build-rustos.sh (static binaries for rust-os),
+             qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)
 ```
 
 ## Running
@@ -26,6 +27,16 @@ python3 tools/ppm2png.py target/shot2.ppm shot2.png
 compositor --exec demo
 ```
 
+On rust-os, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
+the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
+
+```sh
+tools/qemu-rustos.sh            # rust-os checked out at ../rust-os
+```
+
+On rust-os by hand: `tools/build-rustos.sh` makes static binaries in target/rustos/bin;
+put them on its disk and run `/disk/gui/compositor --exec /disk/gui/demo`.
+
 Ctrl+Alt+Backspace quits the compositor. Alt+Tab cycles windows, Alt+F4 closes one.
 Drag a window by its title bar; the X closes it.
 
@@ -33,6 +44,7 @@ Drag a window by its title bar; the X closes it.
 
 - Software compositing with damage tracking; backends: fbdev + evdev, host window
   (winit + softbuffer), headless ✅
+- Runs on rust-os (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
 - Server-side decorations, focus, raise, move, close, implicit pointer grab ✅
 - Keyboard: evdev codes + US-layout text and modifiers to the focused window ✅
 - Vulkan backend for the RTX 2080 Ti (VK_KHR_display) ❌
