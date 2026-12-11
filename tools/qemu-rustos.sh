@@ -15,20 +15,10 @@ out=$gui/target/qemu
 mkdir -p "$out"
 rm -f "$out"/shot*.p?m "$out"/shot*.png
 
-tools/build-rustos.sh >/dev/null
 (cd "$os" && cargo build -q 2>/dev/null)
-
-# The disk: a copy, with /gui/{compositor,demo}.
+# The disk: a copy of rust-os's, with the GUI on it.
 cp "$os/disk.img" "$out/disk.img"
-debugfs=$(command -v debugfs || echo /sbin/debugfs)
-"$debugfs" -R "stat /gui" "$out/disk.img" 2>/dev/null | grep -q "^Inode:" || "$debugfs" -w -R "mkdir /gui" "$out/disk.img" >/dev/null 2>&1
-for p in compositor demo; do
-    "$debugfs" -w -R "rm /gui/$p" "$out/disk.img" >/dev/null 2>&1 || true
-    "$debugfs" -w -f - "$out/disk.img" >/dev/null 2>&1 <<EOF
-write $gui/target/rustos/bin/$p /gui/$p
-sif /gui/$p mode 0100755
-EOF
-done
+tools/install-rustos.sh "$out/disk.img" >/dev/null
 
 mon=$out/mon.sock
 rm -f "$mon" "$out/q.pid"
