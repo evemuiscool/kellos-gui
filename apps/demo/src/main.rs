@@ -32,8 +32,9 @@ impl App {
             let pos = if p.inside { format!("pointer: {}, {}", p.x, p.y) } else { "pointer: outside".into() };
             ui::label(&mut c, 12, 122, &pos);
             ui::label(&mut c, 12, 144, &format!("last key: {}", self.last_key));
-            ui::text_field(&mut c, Rect::new(12, 170, w - 24, 26), &self.text, self.focused);
-            clear = ui::button(&mut c, &p, Rect::new(12, 206, 88, 28), "Clear");
+            ui::label(&mut c, 12, 166, &format!("size: {} x {}", w, h));
+            ui::text_field(&mut c, Rect::new(12, 190, w - 24, 26), &self.text, self.focused);
+            clear = ui::button(&mut c, &p, Rect::new(12, 226, 88, 28), "Clear");
         }
         let colors = [rgb(0xBF, 0x61, 0x6A), rgb(0x6A, 0x9F, 0x5A), self::BLUE];
         for i in 0..3 {
@@ -55,7 +56,7 @@ fn main() -> std::io::Result<()> {
     let mut conn = Connection::connect("demo")?;
     let mut apps = Vec::new();
     for i in 0..n {
-        let win = conn.create_window(&format!("Demo {}", i + 1), 420, 250)?;
+        let win = conn.create_window(&format!("Demo {}", i + 1), 420, 270)?;
         apps.push(App { win, ptr: Pointer::default(), clicks: 0, accent: BLUE, text: String::new(), focused: false, last_key: "-".into() });
     }
     for a in apps.iter_mut() {
@@ -71,7 +72,7 @@ fn main() -> std::io::Result<()> {
         };
         let Some(i) = apps.iter_mut().position(|a| a.win.handle(&e)) else { continue };
         let a = &mut apps[i];
-        let mut redraw = a.ptr.handle(&e);
+        let mut redraw = a.ptr.handle(&e) | a.win.configure(&conn, &e)?;
         match &e {
             Event::CloseRequest { .. } => {
                 let a = apps.remove(i);

@@ -155,6 +155,18 @@ impl Window {
         conn.send(&Request::Attach { id: self.id, width: self.buf.width, height: self.buf.height, stride: self.buf.stride * 4 }, &[self.buf.fd.as_raw_fd()])
     }
 
+    /// If `e` is the compositor asking this window for a new size, take it (a new
+    /// buffer) and return true: the app then redraws everything and commits it.
+    pub fn configure(&mut self, conn: &Connection, e: &Event) -> io::Result<bool> {
+        match *e {
+            Event::Configure { id, width, height } if id == self.id => {
+                if (width as i32, height as i32) != (self.width(), self.height()) { self.resize(conn, width, height)?; }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub fn set_title(&self, conn: &Connection, title: &str) -> io::Result<()> {
         conn.send(&Request::SetTitle { id: self.id, title: title.into() }, &[])
     }

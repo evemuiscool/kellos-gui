@@ -226,6 +226,13 @@ impl Socket {
         Ok(s)
     }
 
+    /// A connected pair (tests, in-process clients).
+    pub fn pair() -> io::Result<(Socket, Socket)> {
+        let mut fds = [0; 2];
+        cvt(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) })?;
+        Ok(unsafe { (Socket(OwnedFd::from_raw_fd(fds[0])), Socket(OwnedFd::from_raw_fd(fds[1]))) })
+    }
+
     pub fn accept(&self) -> io::Result<Socket> {
         let fd = cvt(unsafe { libc::accept4(self.0.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) })?;
         Ok(Socket(unsafe { OwnedFd::from_raw_fd(fd) }))

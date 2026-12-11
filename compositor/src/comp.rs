@@ -14,10 +14,18 @@
 //! each surface in a texture and update only what changed; moving a window or the
 //! cursor then costs no pixel copies at all.
 //!
-//! Dragging the title bar moves the window; pressing in a window raises
-//! and focuses it. Dragging the title bar moves the window; pressing in a window raises
-//! and focuses it. While a button is held after a press in a window's content, that
-//! window gets all pointer events (an implicit grab, so drags leaving it still work).
+//! Dragging the title bar moves the window; pressing in a window raises and focuses it.
+//! While a button is held after a press in a window's content, that window gets all
+//! pointer events (an implicit grab, so drags leaving it still work). Alt+left drag
+//! moves a window from anywhere in it.
+//!
+//! Resizing: drag an edge or corner (a grip a few pixels wide on both sides of the
+//! border), or Alt+right drag anywhere in the window (the nearest corner follows). The
+//! compositor asks the client for the size with `Configure`, one at a time: the next
+//! goes out once the client has attached a buffer for the last one, so a slow client
+//! sees fewer sizes instead of a backlog. The window takes the new size on the Commit
+//! after such an Attach (no blank frame in between); dragging a left or top edge keeps
+//! the opposite edge where it was.
 //!
 //! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Alt+Tab focuses
 //! the next window, Alt+F4 asks the focused one to close.
@@ -100,9 +108,63 @@ struct Window {
     dirty: Vec<Rect>,
     buffer: Option<Buffer>,
     mapped: bool,
+    /// Size asked for with Configure and not yet attached (one in flight at a time).
+    configured: Option<(i32, i32)>,
+    /// Size the current resize drag wants (sent when nothing is in flight).
+    want: Option<(i32, i32)>,
+    /// While resizing from the left / top: the content's right / bottom edge, kept
+    /// where it is when the new size arrives.
+    anchor_right: Option<i32>,
+    anchor_bottom: Option<i32>,
 }
 
+/// Edges of a resize (bits).
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const TOP: u8 = 4;
+const BOTTOM: u8 = 8;
+/// The resize grip reaches this far outside the frame.
+const GRIP: i32 = 6;
+/// Within this of a corner, an edge grip resizes both ways.
+const CORNER: i32 = 16;
+pub const MIN_W: i32 = 96;
+pub const MIN_H: i32 = 32;
+
+/// What the pointer is over.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit { Content, Title, Close, Resize(u8) }
+
 impl Window {
+    fn new(client: usize, id: u32, layer: u64, title: String, x: i32, y: i32, w: i32, h: i32) -> Window {
+        Window { client, id, layer, title, x, y, w, h, surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: false,
+            configured: None, want: None, anchor_right: None, anchor_bottom: None }
+    }
+
+    /// The frame and the resize grip around it.
+    fn grip(&self) -> Rect { let f = self.frame(); Rect::new(f.x - GRIP, f.y - GRIP, f.w + 2 * GRIP, f.h + 2 * GRIP) }
+
+    /// What (x, y) is over, if it is within the grip.
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        if !self.grip().contains(x, y) { return None; }
+        if self.content().contains(x, y) { return Some(Hit::Content); }
+        if self.close_button().contains(x, y) { return Some(Hit::Close); }
+        let f = self.frame();
+        let mut e = 0;
+        if x < f.x + BORDER { e |= LEFT; }
+        if x >= f.right() - BORDER { e |= RIGHT; }
+        if y < f.y + BORDER { e |= TOP; }
+        if y >= f.bottom() - BORDER { e |= BOTTOM; }
+        if e == 0 { return Some(Hit::Title); }
+        // Near a corner, an edge grip takes the other edge too.
+        if e & (LEFT | RIGHT) != 0 && e & (TOP | BOTTOM) == 0 {
+            if y < f.y + CORNER { e |= TOP } else if y >= f.bottom() - CORNER { e |= BOTTOM }
+        }
+        if e & (TOP | BOTTOM) != 0 && e & (LEFT | RIGHT) == 0 {
+            if x < f.x + CORNER { e |= LEFT } else if x >= f.right() - CORNER { e |= RIGHT }
+        }
+        Some(Hit::Resize(e))
+    }
+
     fn content(&self) -> Rect { Rect::new(self.x, self.y, self.w, self.h) }
     fn frame(&self) -> Rect { Rect::new(self.x - BORDER, self.y - TITLE - BORDER, self.w + 2 * BORDER, self.h + TITLE + 2 * BORDER) }
     fn title_bar(&self) -> Rect { Rect::new(self.x, self.y - TITLE, self.w, TITLE) }
@@ -178,7 +240,19 @@ enum Drag {
     Close { key: (usize, u32) },
     /// Pointer events go to this window until every button is up.
     Grab { key: (usize, u32) },
+    /// Resizing by `edges` from where the pointer and the content were at the press.
+    Resize { key: (usize, u32), edges: u8, px: i32, py: i32, start: Rect },
 }
+
+impl Drag {
+    fn key(&self) -> (usize, u32) {
+        match *self { Drag::Move { key, .. } | Drag::Close { key } | Drag::Grab { key } | Drag::Resize { key, .. } => key }
+    }
+}
+
+/// Cursor shapes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CursorShape { Arrow, Resize(u8) }
 
 pub struct Comp {
     pub width: i32,
@@ -187,8 +261,12 @@ pub struct Comp {
     frame: Vec<u32>,
     /// The background: one column, stretched across the screen.
     bg: Vec<u32>,
-    /// The cursor image, 0xAARRGGBB.
+    /// The cursor image, 0xAARRGGBB, cursor_w x cursor_h, its hot spot at `hot`.
     cursor: Vec<u32>,
+    cursor_w: i32,
+    cursor_h: i32,
+    hot: (i32, i32),
+    shape: CursorShape,
     /// Background and cursor textures not yet in a scene.
     statics_dirty: bool,
     next_layer: u64,
@@ -216,10 +294,51 @@ const CURSOR: [&str; 19] = [
     "       XX   ",
 ];
 
+/// A resize cursor's size (square), its hot spot in the middle.
+const RCUR: i32 = 17;
+
+/// The image for a cursor shape: (pixels, width, height, hot spot).
+fn cursor_image(shape: CursorShape) -> (Vec<u32>, i32, i32, (i32, i32)) {
+    let edges = match shape {
+        CursorShape::Arrow => {
+            let px = CURSOR.iter().flat_map(|row| row.bytes().map(|ch| match ch { b'X' => 0xFF00_0000, b'.' => 0xFFFF_FFFF, _ => 0 })).collect();
+            return (px, 12, 19, (0, 0));
+        }
+        CursorShape::Resize(e) => e,
+    };
+    // A double arrow along t (0..=16) with the body |d| <= 1 and heads at both ends.
+    let arrow = |t: i32, d: i32| (0..=16).contains(&t) && (d.abs() <= 1 || d.abs() <= t.min(16 - t).min(5) && t.min(16 - t) <= 5);
+    let horiz = edges & (LEFT | RIGHT) != 0;
+    let vert = edges & (TOP | BOTTOM) != 0;
+    let falling = edges == LEFT | TOP || edges == RIGHT | BOTTOM; // like a backslash
+    let filled = |x: i32, y: i32| -> bool {
+        if !(0..RCUR).contains(&x) || !(0..RCUR).contains(&y) { return false; }
+        match (horiz, vert) {
+            (true, false) => arrow(x, y - 8),
+            (false, true) => arrow(y, x - 8),
+            // Diagonals: along the diagonal, d across it.
+            _ => {
+                let (t, d) = if falling { ((x + y) / 2, x - y) } else { ((16 - x + y) / 2, 16 - x - y) };
+                (0..=16).contains(&t) && (d.abs() <= 1 || d.abs() <= t.min(16 - t).min(5) && t.min(16 - t) <= 5)
+            }
+        }
+    };
+    let mut px = Vec::with_capacity((RCUR * RCUR) as usize);
+    for y in 0..RCUR {
+        for x in 0..RCUR {
+            px.push(if !filled(x, y) { 0 }
+                else if filled(x - 1, y) && filled(x + 1, y) && filled(x, y - 1) && filled(x, y + 1) { 0xFFFF_FFFF }
+                else { 0xFF00_0000 });
+        }
+    }
+    (px, RCUR, RCUR, (RCUR / 2, RCUR / 2))
+}
+
 impl Comp {
     pub fn new(width: i32, height: i32) -> Comp {
         let mut c = Comp {
-            width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), statics_dirty: true, next_layer: 2,
+            width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
+            shape: CursorShape::Arrow, statics_dirty: true, next_layer: 2,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
             close_hover: None, mods: Mods::default(), placed: 0, quit: false,
         };
@@ -228,7 +347,7 @@ impl Comp {
             let t = y * 255 / height.max(1);
             rgb((0x2E + t * 0x10 / 255) as u8, (0x34 + t * 0x08 / 255) as u8, (0x40 + t * 0x18 / 255) as u8)
         }).collect();
-        c.cursor = CURSOR.iter().flat_map(|row| row.bytes().map(|ch| match ch { b'X' => 0xFF00_0000, b'.' => 0xFFFF_FFFF, _ => 0 })).collect();
+        (c.cursor, c.cursor_w, c.cursor_h, c.hot) = cursor_image(CursorShape::Arrow);
         c.damage(c.screen());
         c
     }
@@ -238,7 +357,18 @@ impl Comp {
         let r = r.intersect(&self.screen());
         if !r.is_empty() { self.damage.push(r); }
     }
-    fn cursor_rect(&self) -> Rect { Rect::new(self.cx, self.cy, 12, 19) }
+    fn cursor_rect(&self) -> Rect { Rect::new(self.cx - self.hot.0, self.cy - self.hot.1, self.cursor_w, self.cursor_h) }
+
+    fn set_cursor(&mut self, shape: CursorShape) {
+        if shape == self.shape { return; }
+        let old = self.cursor_rect();
+        self.shape = shape;
+        (self.cursor, self.cursor_w, self.cursor_h, self.hot) = cursor_image(shape);
+        self.statics_dirty = true;
+        self.damage(old);
+        let new = self.cursor_rect();
+        self.damage(new);
+    }
 
     pub fn frame(&self) -> &[u32] { &self.frame }
     /// Something changed on screen since the last render or scene.
@@ -316,8 +446,7 @@ impl Comp {
                 let y = (48 + TITLE + n * 32).min((self.height - height as i32 - BORDER).max(TITLE + BORDER));
                 let layer = self.next_layer;
                 self.next_layer += 1;
-                let mut w = Window { client, id, layer, title, x, y, w: width as i32, h: height as i32,
-                    surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: false };
+                let mut w = Window::new(client, id, layer, title, x, y, width as i32, height as i32);
                 w.alloc();
                 w.decorate(false, false);
                 self.windows.push(w);
@@ -331,25 +460,23 @@ impl Comp {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
                 if fds.len() != 1 { return Err(inval("Attach needs exactly one fd")); }
                 let b = Buffer::map(fds.pop().unwrap(), width, height, stride)?;
-                let w = &mut self.windows[i];
-                let old = w.frame();
-                let resized = (b.width, b.height) != (w.w, w.h);
-                w.buffer = Some(b);
-                if resized {
-                    let b = w.buffer.as_ref().unwrap();
-                    (w.w, w.h) = (b.width, b.height);
-                    w.alloc();
-                    self.redecorate(i);
-                }
-                let w = &self.windows[i];
-                let new = w.frame();
-                if w.mapped { self.damage(old); self.damage(new); }
+                // The size changes on the next Commit, so the old content stays up until
+                // there is new content for the new size.
+                self.windows[i].buffer = Some(b);
+                self.windows[i].configured = None;
+                self.send_configure(i);
             }
             Request::Commit { id, x, y, w: dw, h: dh } => {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
-                let win = &mut self.windows[i];
+                let win = &self.windows[i];
                 let b = win.buffer.as_ref().ok_or_else(|| inval("Commit before Attach"))?;
-                let r = Rect::new(x, y, dw, dh).intersect(&Rect::new(0, 0, b.width, b.height));
+                let mut r = Rect::new(x, y, dw, dh).intersect(&Rect::new(0, 0, b.width, b.height));
+                if (b.width, b.height) != (win.w, win.h) {
+                    r = Rect::new(0, 0, b.width, b.height); // a new size: take all of it
+                    self.resize_to(i, b.width, b.height);
+                }
+                let win = &mut self.windows[i];
+                let b = win.buffer.as_ref().unwrap();
                 let (fw, ox, oy) = (win.frame().w as usize, BORDER, BORDER + TITLE);
                 for row in r.y..r.bottom() {
                     let src = &b.row(row)[r.x as usize..r.right() as usize];
@@ -382,13 +509,77 @@ impl Comp {
         if w.mapped { self.damage(w.frame()); }
         if self.hover == Some(key) { self.hover = None; }
         if self.close_hover == Some(key) { self.close_hover = None; }
-        if matches!(self.drag, Some(Drag::Move { key: k, .. } | Drag::Close { key: k } | Drag::Grab { key: k }) if k == key) { self.drag = None; }
+        if self.drag.is_some_and(|d| d.key() == key) { self.drag = None; self.update_cursor(); }
         if self.focus == Some(key) {
             self.focus = None;
             let top = self.windows.iter().rev().find(|w| w.mapped).map(|w| (w.client, w.id));
             self.set_focus(top);
         }
         self.update_hover();
+    }
+
+    // ---------- resizing ----------
+
+    /// Window i takes content size w x h (its new buffer's): a new surface, the old
+    /// content kept where it overlaps until the commit overwrites it.
+    fn resize_to(&mut self, i: usize, w: i32, h: i32) {
+        let win = &mut self.windows[i];
+        let old_frame = win.frame();
+        if let Some(r) = win.anchor_right { win.x = r - w; }
+        if let Some(b) = win.anchor_bottom { win.y = (b - h).max(TITLE + BORDER); }
+        (win.w, win.h) = (w, h);
+        win.alloc();
+        self.redecorate(i);
+        let new_frame = self.windows[i].frame();
+        if self.windows[i].mapped { self.damage(old_frame); self.damage(new_frame); }
+        // The pointer may now be over something else.
+        self.update_hover();
+    }
+
+    /// Ask the client of window i for the size the resize wants, unless a Configure is
+    /// still unanswered or it already has that size.
+    fn send_configure(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        let Some(want) = w.want else { return };
+        if w.configured.is_some() { return; }
+        let current = w.buffer.as_ref().map(|b| (b.width, b.height)).unwrap_or((w.w, w.h));
+        if want == current { return; }
+        w.configured = Some(want);
+        let (c, id) = (w.client, w.id);
+        self.send(c, Event::Configure { id, width: want.0 as u32, height: want.1 as u32 });
+    }
+
+    fn start_resize(&mut self, i: usize, edges: u8) {
+        let w = &mut self.windows[i];
+        let key = (w.client, w.id);
+        w.anchor_right = (edges & LEFT != 0).then(|| w.x + w.w);
+        w.anchor_bottom = (edges & TOP != 0).then(|| w.y + w.h);
+        self.drag = Some(Drag::Resize { key, edges, px: self.cx, py: self.cy, start: w.content() });
+        self.set_cursor(CursorShape::Resize(edges));
+    }
+
+    fn drag_resize(&mut self, key: (usize, u32), edges: u8, px: i32, py: i32, start: Rect) {
+        let Some(i) = self.win(key) else { return };
+        let (dx, dy) = (self.cx - px, self.cy - py);
+        let mut w = start.w;
+        let mut h = start.h;
+        if edges & RIGHT != 0 { w += dx; }
+        if edges & LEFT != 0 { w -= dx; }
+        if edges & BOTTOM != 0 { h += dy; }
+        if edges & TOP != 0 { h -= dy; }
+        let w = w.clamp(MIN_W, MAX_SIZE as i32);
+        let h = h.clamp(MIN_H, MAX_SIZE as i32);
+        self.windows[i].want = Some((w, h));
+        self.send_configure(i);
+    }
+
+    fn end_resize(&mut self, key: (usize, u32)) {
+        if let Some(i) = self.win(key) {
+            // The last size goes out when the client answers the one in flight; then
+            // nothing more is wanted.
+            self.send_configure(i);
+            if self.windows[i].configured.is_none() { self.windows[i].want = None; }
+        }
     }
 
     // ---------- stacking, focus ----------
@@ -427,9 +618,23 @@ impl Comp {
         if self.windows[i].mapped { self.damage(r); }
     }
 
-    /// The topmost mapped window whose frame is under (x, y).
-    fn window_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.windows.iter().rposition(|w| w.mapped && w.frame().contains(x, y))
+    /// The topmost mapped window whose frame (or resize grip) is under (x, y), and
+    /// what of it.
+    fn window_at(&self, x: i32, y: i32) -> Option<(usize, Hit)> {
+        self.windows.iter().enumerate().rev().filter(|(_, w)| w.mapped).find_map(|(i, w)| w.hit(x, y).map(|h| (i, h)))
+    }
+
+    /// The cursor for the drag or what the pointer is over.
+    fn update_cursor(&mut self) {
+        let shape = match self.drag {
+            Some(Drag::Resize { edges, .. }) => CursorShape::Resize(edges),
+            Some(_) => CursorShape::Arrow,
+            None => match self.window_at(self.cx, self.cy) {
+                Some((_, Hit::Resize(e))) => CursorShape::Resize(e),
+                _ => CursorShape::Arrow,
+            },
+        };
+        self.set_cursor(shape);
     }
 
     // ---------- input ----------
@@ -457,6 +662,10 @@ impl Comp {
         self.cy = y;
         let new = self.cursor_rect();
         self.damage(new);
+        if let Some(Drag::Resize { key, edges, px, py, start }) = self.drag {
+            self.drag_resize(key, edges, px, py, start);
+            return;
+        }
         if let Some(Drag::Move { key, dx, dy }) = self.drag {
             if let Some(i) = self.win(key) {
                 let old = self.windows[i].frame();
@@ -475,7 +684,9 @@ impl Comp {
     /// Send motion (or leave) for the pointer's position.
     fn update_hover(&mut self) {
         let (x, y) = (self.cx, self.cy);
-        let close = self.window_at(x, y).filter(|&i| self.windows[i].close_button().contains(x, y)).map(|i| (self.windows[i].client, self.windows[i].id));
+        self.update_cursor();
+        let under = self.window_at(x, y);
+        let close = under.filter(|&(_, h)| h == Hit::Close).map(|(i, _)| (self.windows[i].client, self.windows[i].id));
         if close != self.close_hover {
             let old = std::mem::replace(&mut self.close_hover, close);
             for k in [old, close].into_iter().flatten() {
@@ -485,7 +696,7 @@ impl Comp {
         let target = match self.drag {
             Some(Drag::Grab { key }) => self.win(key),
             Some(_) => None,
-            None => self.window_at(x, y).filter(|&i| self.windows[i].content().contains(x, y)),
+            None => under.filter(|&(_, h)| h == Hit::Content).map(|(i, _)| i),
         };
         let key = target.map(|i| (self.windows[i].client, self.windows[i].id));
         if self.hover != key {
@@ -504,7 +715,7 @@ impl Comp {
         if pressed { self.buttons |= bit } else { self.buttons &= !bit }
         if pressed {
             if self.drag.is_none() {
-                let Some(i) = self.window_at(self.cx, self.cy) else {
+                let Some((i, hit)) = self.window_at(self.cx, self.cy) else {
                     return;
                 };
                 let key = (self.windows[i].client, self.windows[i].id);
@@ -512,13 +723,24 @@ impl Comp {
                 let i = self.windows.len() - 1;
                 self.set_focus(Some(key));
                 let w = &self.windows[i];
-                if w.close_button().contains(self.cx, self.cy) {
-                    self.drag = Some(Drag::Close { key });
-                } else if !w.content().contains(self.cx, self.cy) {
+                let alt = self.mods.bits() & proto::MOD_ALT != 0;
+                if alt && code == proto::BTN_LEFT {
                     self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y });
+                } else if alt && code == proto::BTN_RIGHT {
+                    // The nearest corner follows the pointer.
+                    let c = w.content();
+                    let edges = (if self.cx < c.x + c.w / 2 { LEFT } else { RIGHT }) | (if self.cy < c.y + c.h / 2 { TOP } else { BOTTOM });
+                    self.start_resize(i, edges);
                 } else {
-                    self.drag = Some(Drag::Grab { key });
-                    self.update_hover();
+                    match hit {
+                        Hit::Close => self.drag = Some(Drag::Close { key }),
+                        Hit::Title => self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y }),
+                        Hit::Resize(edges) => self.start_resize(i, edges),
+                        Hit::Content => {
+                            self.drag = Some(Drag::Grab { key });
+                            self.update_hover();
+                        }
+                    }
                 }
             }
             if let Some(Drag::Grab { key }) = self.drag { self.send(key.0, Event::PointerButton { id: key.1, button: code, pressed: true }); }
@@ -536,6 +758,11 @@ impl Comp {
                 }
             }
             Some(Drag::Move { .. }) if self.buttons == 0 => { self.drag = None; self.update_hover(); }
+            Some(Drag::Resize { key, .. }) if self.buttons == 0 => {
+                self.drag = None;
+                self.end_resize(key);
+                self.update_hover();
+            }
             _ => {}
         }
     }
@@ -601,8 +828,9 @@ impl Comp {
     }
 
     fn draw_cursor(&self, c: &mut Canvas) {
+        let r = self.cursor_rect();
         for (i, &p) in self.cursor.iter().enumerate() {
-            if p >> 24 != 0 { c.fill(Rect::new(self.cx + i as i32 % 12, self.cy + i as i32 / 12, 1, 1), p & 0xFF_FFFF); }
+            if p >> 24 != 0 { c.fill(Rect::new(r.x + i as i32 % self.cursor_w, r.y + i as i32 / self.cursor_w, 1, 1), p & 0xFF_FFFF); }
         }
     }
 
@@ -615,8 +843,8 @@ impl Comp {
             let f = w.frame();
             layers.push(Layer { id: w.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &w.surface, dirty: w.dirty.clone(), opaque: true });
         }
-        layers.push(Layer { id: CURSOR_LAYER, rect: self.cursor_rect(), tex_w: 12, tex_h: 19, pixels: &self.cursor,
-            dirty: all(12, 19), opaque: false });
+        layers.push(Layer { id: CURSOR_LAYER, rect: self.cursor_rect(), tex_w: self.cursor_w, tex_h: self.cursor_h, pixels: &self.cursor,
+            dirty: all(self.cursor_w, self.cursor_h), opaque: false });
         Scene { layers }
     }
 
@@ -657,8 +885,8 @@ impl Comp {
     pub fn test_window(&mut self, id: u32, title: &str, x: i32, y: i32, w: i32, h: i32, f: impl Fn(i32, i32) -> u32) {
         let layer = self.next_layer;
         self.next_layer += 1;
-        let mut win = Window { client: usize::MAX, id, layer, title: title.into(), x, y, w, h,
-            surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: true };
+        let mut win = Window::new(usize::MAX, id, layer, title.into(), x, y, w, h);
+        win.mapped = true;
         win.alloc();
         self.windows.push(win);
         self.test_paint(id, Rect::new(0, 0, w, h), f);
@@ -684,4 +912,135 @@ impl Comp {
 
     #[cfg(test)]
     pub fn test_destroy(&mut self, id: u32) { self.remove_window((usize::MAX, id)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{FromRawFd, RawFd};
+
+    /// A client on a socket pair with a memfd buffer.
+    struct Fake { sock: Socket, key: usize }
+
+    fn memfd(w: u32, h: u32, color: u32) -> OwnedFd {
+        let fd = unsafe { libc::memfd_create(c"t".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let px: Vec<u8> = (0..w * h).flat_map(|_| color.to_le_bytes()).collect();
+        assert_eq!(unsafe { libc::write(fd, px.as_ptr() as *const _, px.len()) }, px.len() as isize);
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    impl Fake {
+        fn new(c: &mut Comp) -> Fake {
+            let (srv, cli) = Socket::pair().unwrap();
+            let key = c.add_client(srv);
+            let f = Fake { sock: cli, key };
+            f.req(c, Request::Hello { version: proto::VERSION, name: "t".into() }, &[]);
+            f
+        }
+        fn req(&self, c: &mut Comp, r: Request, fds: &[RawFd]) {
+            self.sock.send_request(&r, fds).unwrap();
+            c.client_readable(self.key);
+        }
+        fn attach_commit(&self, c: &mut Comp, id: u32, w: u32, h: u32) {
+            let fd = memfd(w, h, 0x123456);
+            self.req(c, Request::Attach { id, width: w, height: h, stride: w * 4 }, &[fd.as_raw_fd()]);
+            self.req(c, Request::Commit { id, x: 0, y: 0, w: w as i32, h: h as i32 }, &[]);
+        }
+        fn events(&self) -> Vec<Event> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; proto::MAX_MSG];
+            while proto::wait_readable(self.sock.as_raw_fd(), 0).unwrap() {
+                let (n, _) = self.sock.recv(&mut buf).unwrap();
+                out.push(Event::decode(&buf[..n]).unwrap());
+            }
+            out
+        }
+        fn configures(&self) -> Vec<(u32, u32)> {
+            self.events().into_iter().filter_map(|e| match e { Event::Configure { width, height, .. } => Some((width, height)), _ => None }).collect()
+        }
+    }
+
+    fn content(c: &Comp, id: u32) -> Rect { c.windows[c.win((0, id)).unwrap()].content() }
+
+    #[test]
+    fn resize_by_edges() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        f.req(&mut c, Request::CreateWindow { id: 1, width: 200, height: 100, title: "t".into() }, &[]);
+        f.attach_commit(&mut c, 1, 200, 100);
+        f.events();
+        let r0 = content(&c, 1);
+        assert_eq!((r0.w, r0.h), (200, 100));
+
+        // Grab the right edge just outside the border.
+        let (ex, ey) = (r0.right() + BORDER + 2, r0.y + 50);
+        c.input(Input::MoveTo { x: ex, y: ey });
+        assert_eq!(c.shape, CursorShape::Resize(RIGHT));
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
+        c.input(Input::MoveTo { x: ex + 50, y: ey });
+        assert_eq!(f.configures(), vec![(250, 100)]);
+        // One Configure at a time.
+        c.input(Input::MoveTo { x: ex + 100, y: ey });
+        assert_eq!(f.configures(), vec![]);
+        // Attaching takes the size only at Commit; then the next size goes out.
+        let fd = memfd(250, 100, 0x00FF00);
+        f.req(&mut c, Request::Attach { id: 1, width: 250, height: 100, stride: 1000 }, &[fd.as_raw_fd()]);
+        assert_eq!(content(&c, 1).w, 200);
+        assert_eq!(f.configures(), vec![(300, 100)]);
+        f.req(&mut c, Request::Commit { id: 1, x: 0, y: 0, w: 250, h: 100 }, &[]);
+        assert_eq!(content(&c, 1), Rect::new(r0.x, r0.y, 250, 100));
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
+        f.attach_commit(&mut c, 1, 300, 100);
+        assert_eq!(content(&c, 1), Rect::new(r0.x, r0.y, 300, 100));
+        assert_eq!(f.configures(), vec![]);
+
+        // The top left corner: the bottom right stays put; the minimum size holds.
+        let r1 = content(&c, 1);
+        let fr = c.windows[0].frame();
+        c.input(Input::MoveTo { x: fr.x - 3, y: fr.y - 3 });
+        assert_eq!(c.shape, CursorShape::Resize(LEFT | TOP));
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
+        c.input(Input::MoveTo { x: fr.x + 400, y: fr.y - 23 });
+        assert_eq!(f.configures(), vec![(MIN_W as u32, 120)]);
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
+        f.attach_commit(&mut c, 1, MIN_W as u32, 120);
+        let r2 = content(&c, 1);
+        assert_eq!((r2.right(), r2.bottom()), (r1.right(), r1.bottom()));
+        assert_eq!((r2.w, r2.h), (MIN_W, 120));
+        // Off the window: the arrow again.
+        c.input(Input::MoveTo { x: 700, y: 500 });
+        assert_eq!(c.shape, CursorShape::Arrow);
+    }
+
+    #[test]
+    fn alt_right_drag_resizes() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        f.req(&mut c, Request::CreateWindow { id: 1, width: 200, height: 100, title: "t".into() }, &[]);
+        f.attach_commit(&mut c, 1, 200, 100);
+        f.events();
+        let r = content(&c, 1);
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 1 });
+        c.input(Input::MoveTo { x: r.x + 150, y: r.y + 80 });
+        c.input(Input::Button { code: proto::BTN_RIGHT, pressed: true });
+        c.input(Input::MoveTo { x: r.x + 190, y: r.y + 100 });
+        c.input(Input::Button { code: proto::BTN_RIGHT, pressed: false });
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
+        let ev = f.events();
+        assert!(ev.contains(&Event::Configure { id: 1, width: 240, height: 120 }), "{:?}", ev);
+        // The client never saw the button: it was the compositor's.
+        assert!(!ev.iter().any(|e| matches!(e, Event::PointerButton { .. })), "{:?}", ev);
+    }
+
+    #[test]
+    fn resize_cursors_are_double_arrows() {
+        for e in [LEFT, TOP, LEFT | TOP, RIGHT | TOP] {
+            let (px, w, h, hot) = cursor_image(CursorShape::Resize(e));
+            assert_eq!((w, h, hot), (RCUR, RCUR, (8, 8)));
+            // Opaque at the hot spot, white inside with a black outline.
+            assert_eq!(px[(8 * RCUR + 8) as usize], 0xFFFF_FFFF, "{}", e);
+            assert!(px.iter().filter(|&&p| p == 0xFF00_0000).count() > 20);
+        }
+    }
 }

@@ -53,7 +53,8 @@ and puts them (and glibc, if missing) on the disk. For the Vulkan backend run ru
 `tools/install-vulkan.sh` on it too. Then run `/disk/gui/compositor --exec /disk/gui/demo`.
 
 Ctrl+Alt+Backspace quits the compositor. Alt+Tab cycles windows, Alt+F4 closes one.
-Drag a window by its title bar; the X closes it.
+Drag a window by its title bar (or Alt+drag anywhere in it); the X closes it. Resize by
+dragging an edge or corner, or Alt+right drag.
 
 ## Status
 
@@ -62,8 +63,9 @@ Drag a window by its title bar; the X closes it.
 - Runs on rust-os (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
 - Server-side decorations, focus, raise, move, close, implicit pointer grab ✅
 - Keyboard: evdev codes + US-layout text and modifiers to the focused window ✅
-- Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti ✅ (GPU
-  compositing: tested on the host GPU offscreen, not yet booted 🔶)
-- Resizing, a fuller toolkit, a terminal (rust-os needs PTYs first) ❌
+- Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti with GPU
+  compositing ✅
+- Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
+- A fuller toolkit ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).

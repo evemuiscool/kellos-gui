@@ -1,0 +1,16 @@
+# Resize a demo window by its bottom-right corner, then by Alt+right drag.
+spawn target/debug/demo 1
+wait_windows 1
+sleep 200
+# Demo 1's content: (48, 72), 420 x 270. Grab just outside the bottom right corner.
+move 470 344
+sleep 50
+screenshot target/resize0.ppm
+down
+move 620 444
+move 720 494
+sleep 200
+up
+sleep 300
+screenshot target/resize1.ppm
+quit
