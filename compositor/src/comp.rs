@@ -1,13 +1,21 @@
 //! The compositor's state: clients, windows in stacking order, the pointer, focus and
 //! the frame they are composited into.
 //!
-//! Drawing is damage-driven: anything that changes on screen adds a rectangle to
-//! `damage`, and `render` recomposites only those (background, then the windows bottom
-//! to top, then the cursor). Windows are drawn from the compositor's own copy of their
-//! pixels, taken from the client's shared buffer on Commit.
+//! Every window has a surface: its whole frame (a 1-pixel border, the title bar with
+//! the title and a close button, and the content, copied from the client's shared
+//! buffer on Commit). Decorations are drawn into it only when they change (focus,
+//! title, close-button hover), so a frame is just layers stacked up: the background,
+//! the window surfaces bottom to top, the cursor.
 //!
-//! Decorations are drawn here: a 1-pixel border and a title bar with the title and a
-//! close button. Dragging the title bar moves the window; pressing in a window raises
+//! Two ways to show that. CPU backends (fb, headless, host) get `render`: damage-driven,
+//! anything that changes on screen adds a rectangle to `damage` and only those are
+//! recomposited into `frame`. GPU backends (vk) get `scene`: the layers, each with the
+//! rectangles of its surface that changed since the last scene, so a backend can keep
+//! each surface in a texture and update only what changed; moving a window or the
+//! cursor then costs no pixel copies at all.
+//!
+//! Dragging the title bar moves the window; pressing in a window raises
+//! and focuses it. Dragging the title bar moves the window; pressing in a window raises
 //! and focuses it. While a button is held after a press in a window's content, that
 //! window gets all pointer events (an implicit grab, so drags leaving it still work).
 //!
@@ -70,16 +78,26 @@ impl Drop for Buffer {
     fn drop(&mut self) { unsafe { libc::munmap(self.ptr as *mut _, self.bytes) }; }
 }
 
+/// Content colour until the client commits.
+const BLANK: Color = 0x00ECEFF4;
+/// More changed rectangles than this in a surface become one bounding box.
+const MAX_DIRTY: usize = 16;
+
 struct Window {
     client: usize,
     id: u32,
+    /// Never reused: names the window's layer (texture) for GPU backends.
+    layer: u64,
     title: String,
     /// Content position on screen and size.
     x: i32,
     y: i32,
     w: i32,
     h: i32,
-    pixels: Vec<u32>,
+    /// The whole frame, frame().w x frame().h, decorations included.
+    surface: Vec<u32>,
+    /// Rectangles of `surface` changed since the last scene.
+    dirty: Vec<Rect>,
     buffer: Option<Buffer>,
     mapped: bool,
 }
@@ -89,7 +107,66 @@ impl Window {
     fn frame(&self) -> Rect { Rect::new(self.x - BORDER, self.y - TITLE - BORDER, self.w + 2 * BORDER, self.h + TITLE + 2 * BORDER) }
     fn title_bar(&self) -> Rect { Rect::new(self.x, self.y - TITLE, self.w, TITLE) }
     fn close_button(&self) -> Rect { Rect::new(self.x + self.w - TITLE + 3, self.y - TITLE + 3, TITLE - 6, TITLE - 6) }
+    /// Screen rect -> surface rect.
+    fn local(&self, r: Rect) -> Rect { let f = self.frame(); r.offset(-f.x, -f.y) }
+
+    fn mark(&mut self, r: Rect) {
+        let f = self.frame();
+        let r = r.intersect(&Rect::new(0, 0, f.w, f.h));
+        if r.is_empty() { return; }
+        self.dirty.push(r);
+        if self.dirty.len() > MAX_DIRTY { self.dirty = vec![self.dirty.iter().fold(Rect::default(), |a, r| a.union(r))]; }
+    }
+
+    /// A new surface for the current size: border, blank content (decorations follow).
+    fn alloc(&mut self) {
+        let f = self.frame();
+        self.surface = vec![BLANK; f.w as usize * f.h as usize];
+        Canvas::new(&mut self.surface, f.w, f.h, f.w as usize).outline(Rect::new(0, 0, f.w, f.h), BORDER_COLOR);
+        self.dirty = vec![Rect::new(0, 0, f.w, f.h)];
+    }
+
+    /// Draw the title bar (title, close button) into the surface.
+    fn decorate(&mut self, focused: bool, close_hover: bool) {
+        let (f, tb, cb) = (self.frame(), self.local(self.title_bar()), self.local(self.close_button()));
+        let mut c = Canvas::new(&mut self.surface, f.w, f.h, f.w as usize);
+        c.fill(tb, if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
+        if close_hover { c.fill(cb, CLOSE_HOVER); }
+        // The title, clipped so it can't run under the close button.
+        c.set_clip(Rect::new(tb.x + 8, tb.y, cb.x - tb.x - 12, TITLE));
+        c.text(tb.x + 8, tb.y + (TITLE - 16) / 2, &self.title, if focused { TITLE_TEXT } else { TITLE_TEXT_DIM });
+        c.set_clip(Rect::new(0, 0, f.w, f.h));
+        // The close button's X.
+        let col = if focused || close_hover { TITLE_TEXT } else { TITLE_TEXT_DIM };
+        for i in 4..cb.w - 4 {
+            c.fill(Rect::new(cb.x + i, cb.y + i, 2, 1), col);
+            c.fill(Rect::new(cb.x + cb.w - 2 - i, cb.y + i, 2, 1), col);
+        }
+        self.mark(tb);
+    }
 }
+
+/// One textured rectangle of a scene.
+pub struct Layer<'a> {
+    /// Stable while the layer exists; never reused.
+    pub id: u64,
+    /// Where on screen (desktop pixels); the texture is stretched to fit.
+    pub rect: Rect,
+    pub tex_w: i32,
+    pub tex_h: i32,
+    /// tex_w x tex_h pixels, 0xAARRGGBB.
+    pub pixels: &'a [u32],
+    /// Rectangles of `pixels` changed since the last scene (all of it for a new layer).
+    pub dirty: Vec<Rect>,
+    /// Ignore alpha (client pixels have 0 there); otherwise blend by it.
+    pub opaque: bool,
+}
+
+/// What is on screen, bottom to top.
+pub struct Scene<'a> { pub layers: Vec<Layer<'a>> }
+
+pub const BACKGROUND_LAYER: u64 = 0;
+pub const CURSOR_LAYER: u64 = 1;
 
 struct Client { sock: Socket, name: String, dead: bool }
 
@@ -106,7 +183,15 @@ enum Drag {
 pub struct Comp {
     pub width: i32,
     pub height: i32,
+    /// The CPU-composited frame (empty until render or screenshot needs it).
     frame: Vec<u32>,
+    /// The background: one column, stretched across the screen.
+    bg: Vec<u32>,
+    /// The cursor image, 0xAARRGGBB.
+    cursor: Vec<u32>,
+    /// Background and cursor textures not yet in a scene.
+    statics_dirty: bool,
+    next_layer: u64,
     damage: Vec<Rect>,
     clients: Vec<Option<Client>>,
     /// Stacking order: the last is on top.
@@ -134,10 +219,16 @@ const CURSOR: [&str; 19] = [
 impl Comp {
     pub fn new(width: i32, height: i32) -> Comp {
         let mut c = Comp {
-            width, height, frame: vec![0; width as usize * height as usize], damage: Vec::new(), clients: Vec::new(),
-            windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
+            width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), statics_dirty: true, next_layer: 2,
+            damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
             close_hover: None, mods: Mods::default(), placed: 0, quit: false,
         };
+        // A vertical gradient.
+        c.bg = (0..height).map(|y| {
+            let t = y * 255 / height.max(1);
+            rgb((0x2E + t * 0x10 / 255) as u8, (0x34 + t * 0x08 / 255) as u8, (0x40 + t * 0x18 / 255) as u8)
+        }).collect();
+        c.cursor = CURSOR.iter().flat_map(|row| row.bytes().map(|ch| match ch { b'X' => 0xFF00_0000, b'.' => 0xFFFF_FFFF, _ => 0 })).collect();
         c.damage(c.screen());
         c
     }
@@ -150,6 +241,8 @@ impl Comp {
     fn cursor_rect(&self) -> Rect { Rect::new(self.cx, self.cy, 12, 19) }
 
     pub fn frame(&self) -> &[u32] { &self.frame }
+    /// Something changed on screen since the last render or scene.
+    pub fn has_damage(&self) -> bool { !self.damage.is_empty() }
     pub fn mapped_windows(&self) -> usize { self.windows.iter().filter(|w| w.mapped).count() }
 
     // ---------- clients ----------
@@ -221,16 +314,18 @@ impl Comp {
                 self.placed += 1;
                 let x = (48 + n * 32).min((self.width - width as i32 - BORDER).max(BORDER));
                 let y = (48 + TITLE + n * 32).min((self.height - height as i32 - BORDER).max(TITLE + BORDER));
-                self.windows.push(Window {
-                    client, id, title, x, y, w: width as i32, h: height as i32,
-                    pixels: vec![0x00ECEFF4; width as usize * height as usize], buffer: None, mapped: false,
-                });
+                let layer = self.next_layer;
+                self.next_layer += 1;
+                let mut w = Window { client, id, layer, title, x, y, w: width as i32, h: height as i32,
+                    surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: false };
+                w.alloc();
+                w.decorate(false, false);
+                self.windows.push(w);
             }
             Request::SetTitle { id, title } => {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
                 self.windows[i].title = title;
-                let r = self.windows[i].title_bar();
-                self.damage(r);
+                self.redecorate(i);
             }
             Request::Attach { id, width, height, stride } => {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
@@ -238,12 +333,15 @@ impl Comp {
                 let b = Buffer::map(fds.pop().unwrap(), width, height, stride)?;
                 let w = &mut self.windows[i];
                 let old = w.frame();
-                if (b.width, b.height) != (w.w, w.h) {
-                    w.w = b.width;
-                    w.h = b.height;
-                    w.pixels = vec![0x00ECEFF4; b.width as usize * b.height as usize];
-                }
+                let resized = (b.width, b.height) != (w.w, w.h);
                 w.buffer = Some(b);
+                if resized {
+                    let b = w.buffer.as_ref().unwrap();
+                    (w.w, w.h) = (b.width, b.height);
+                    w.alloc();
+                    self.redecorate(i);
+                }
+                let w = &self.windows[i];
                 let new = w.frame();
                 if w.mapped { self.damage(old); self.damage(new); }
             }
@@ -252,11 +350,13 @@ impl Comp {
                 let win = &mut self.windows[i];
                 let b = win.buffer.as_ref().ok_or_else(|| inval("Commit before Attach"))?;
                 let r = Rect::new(x, y, dw, dh).intersect(&Rect::new(0, 0, b.width, b.height));
+                let (fw, ox, oy) = (win.frame().w as usize, BORDER, BORDER + TITLE);
                 for row in r.y..r.bottom() {
                     let src = &b.row(row)[r.x as usize..r.right() as usize];
-                    let d = row as usize * win.w as usize + r.x as usize;
-                    win.pixels[d..d + r.w as usize].copy_from_slice(src);
+                    let d = (row + oy) as usize * fw + (r.x + ox) as usize;
+                    win.surface[d..d + r.w as usize].copy_from_slice(src);
                 }
+                win.mark(r.offset(ox, oy));
                 let first = !win.mapped;
                 win.mapped = true;
                 let screen_r = if first { win.frame() } else { r.offset(win.x, win.y) };
@@ -305,19 +405,26 @@ impl Comp {
         if self.focus == key { return; }
         if let Some(old) = self.focus.take() {
             if let Some(i) = self.win(old) {
-                let r = self.windows[i].title_bar();
-                self.damage(r);
+                self.redecorate(i);
                 self.send(old.0, Event::Focus { id: old.1, focused: false });
             }
         }
         if let Some(new) = key {
             if let Some(i) = self.win(new) {
-                let r = self.windows[i].title_bar();
-                self.damage(r);
-                self.send(new.0, Event::Focus { id: new.1, focused: true });
                 self.focus = Some(new);
+                self.redecorate(i);
+                self.send(new.0, Event::Focus { id: new.1, focused: true });
             }
         }
+    }
+
+    /// Redraw window i's title bar for the current focus and hover.
+    fn redecorate(&mut self, i: usize) {
+        let key = (self.windows[i].client, self.windows[i].id);
+        let (focused, hover) = (self.focus == Some(key), self.close_hover == Some(key));
+        self.windows[i].decorate(focused, hover);
+        let r = self.windows[i].title_bar();
+        if self.windows[i].mapped { self.damage(r); }
     }
 
     /// The topmost mapped window whose frame is under (x, y).
@@ -370,10 +477,10 @@ impl Comp {
         let (x, y) = (self.cx, self.cy);
         let close = self.window_at(x, y).filter(|&i| self.windows[i].close_button().contains(x, y)).map(|i| (self.windows[i].client, self.windows[i].id));
         if close != self.close_hover {
-            for k in [self.close_hover, close].into_iter().flatten() {
-                if let Some(i) = self.win(k) { let r = self.windows[i].close_button(); self.damage(r); }
+            let old = std::mem::replace(&mut self.close_hover, close);
+            for k in [old, close].into_iter().flatten() {
+                if let Some(i) = self.win(k) { self.redecorate(i); }
             }
-            self.close_hover = close;
         }
         let target = match self.drag {
             Some(Drag::Grab { key }) => self.win(key),
@@ -461,9 +568,14 @@ impl Comp {
 
     // ---------- drawing ----------
 
-    /// Recomposite what is damaged; returns those rectangles (for the backend).
+    /// Recomposite what is damaged into `frame` (CPU backends); returns those
+    /// rectangles (for the backend).
     pub fn render(&mut self) -> Vec<Rect> {
         let mut damage = std::mem::take(&mut self.damage);
+        if self.frame.len() != (self.width * self.height) as usize {
+            self.frame = vec![0; (self.width * self.height) as usize];
+            damage = vec![self.screen()];
+        }
         if damage.is_empty() { return damage; }
         // Many small rectangles cost more than their bounding box.
         if damage.len() > 32 { damage = vec![damage.iter().fold(Rect::default(), |a, r| a.union(r))]; }
@@ -473,61 +585,103 @@ impl Comp {
             let mut c = Canvas::new(&mut frame, w, h, w as usize);
             for r in &damage {
                 c.set_clip(*r);
-                self.draw_background(&mut c, *r);
+                for y in r.y..r.bottom() { c.fill(Rect::new(r.x, y, r.w, 1), self.bg[y as usize]); }
                 for win in &self.windows {
-                    if win.mapped && !win.frame().intersect(r).is_empty() { self.draw_window(&mut c, win, *r); }
+                    let f = win.frame();
+                    if win.mapped && !f.intersect(r).is_empty() { c.blit(f.x, f.y, &win.surface, f.w, f.h, f.w as usize); }
                 }
                 self.draw_cursor(&mut c);
             }
         }
         self.frame = frame;
+        // Nobody wants the surfaces' changes here.
+        for win in &mut self.windows { win.dirty.clear(); }
+        self.statics_dirty = false;
         damage
     }
 
-    fn draw_background(&self, c: &mut Canvas, r: Rect) {
-        // A vertical gradient, one fill per row.
-        for y in r.y..r.bottom() {
-            let t = y * 255 / self.height.max(1);
-            let col = rgb((0x2E + t * 0x10 / 255) as u8, (0x34 + t * 0x08 / 255) as u8, (0x40 + t * 0x18 / 255) as u8);
-            c.fill(Rect::new(r.x, y, r.w, 1), col);
-        }
-    }
-
-    fn draw_window(&self, c: &mut Canvas, w: &Window, clip: Rect) {
-        let key = (w.client, w.id);
-        let focused = self.focus == Some(key);
-        c.outline(w.frame(), BORDER_COLOR);
-        let tb = w.title_bar();
-        c.fill(tb, if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
-        let cb = w.close_button();
-        if self.close_hover == Some(key) { c.fill(cb, CLOSE_HOVER); }
-        // The title, clipped so it can't run under the close button.
-        let old = c.set_clip(clip.intersect(&Rect::new(tb.x + 8, tb.y, cb.x - tb.x - 12, TITLE)));
-        c.text(tb.x + 8, tb.y + (TITLE - 16) / 2, &w.title, if focused { TITLE_TEXT } else { TITLE_TEXT_DIM });
-        c.set_clip(old);
-        // The close button's X.
-        let col = if focused || self.close_hover == Some(key) { TITLE_TEXT } else { TITLE_TEXT_DIM };
-        for i in 4..cb.w - 4 {
-            c.fill(Rect::new(cb.x + i, cb.y + i, 2, 1), col);
-            c.fill(Rect::new(cb.x + cb.w - 2 - i, cb.y + i, 2, 1), col);
-        }
-        c.blit(w.x, w.y, &w.pixels, w.w, w.h, w.w as usize);
-    }
-
     fn draw_cursor(&self, c: &mut Canvas) {
-        for (dy, row) in CURSOR.iter().enumerate() {
-            for (dx, ch) in row.bytes().enumerate() {
-                let col = match ch { b'X' => 0x000000, b'.' => 0xFFFFFF, _ => continue };
-                c.fill(Rect::new(self.cx + dx as i32, self.cy + dy as i32, 1, 1), col);
-            }
+        for (i, &p) in self.cursor.iter().enumerate() {
+            if p >> 24 != 0 { c.fill(Rect::new(self.cx + i as i32 % 12, self.cy + i as i32 / 12, 1, 1), p & 0xFF_FFFF); }
         }
+    }
+
+    /// The layers to show (GPU backends). Call `scene_done` once they are taken.
+    pub fn scene(&self) -> Scene<'_> {
+        let all = |w: i32, h: i32| if self.statics_dirty { vec![Rect::new(0, 0, w, h)] } else { Vec::new() };
+        let mut layers = vec![Layer { id: BACKGROUND_LAYER, rect: self.screen(), tex_w: 1, tex_h: self.height,
+            pixels: &self.bg, dirty: all(1, self.height), opaque: true }];
+        for w in self.windows.iter().filter(|w| w.mapped) {
+            let f = w.frame();
+            layers.push(Layer { id: w.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &w.surface, dirty: w.dirty.clone(), opaque: true });
+        }
+        layers.push(Layer { id: CURSOR_LAYER, rect: self.cursor_rect(), tex_w: 12, tex_h: 19, pixels: &self.cursor,
+            dirty: all(12, 19), opaque: false });
+        Scene { layers }
+    }
+
+    /// The scene was shown: forget damage and the surfaces' changes.
+    pub fn scene_done(&mut self) {
+        self.damage.clear();
+        // Unmapped windows keep theirs: they are not in a scene yet.
+        for win in self.windows.iter_mut().filter(|w| w.mapped) { win.dirty.clear(); }
+        self.statics_dirty = false;
+    }
+
+    /// The whole frame composited on the CPU, whatever the backend, leaving damage
+    /// and the surfaces' changes for the backend.
+    pub fn cpu_frame(&mut self) -> &[u32] {
+        let pending = self.damage.clone();
+        let dirty: Vec<Vec<Rect>> = self.windows.iter().map(|w| w.dirty.clone()).collect();
+        let statics = self.statics_dirty;
+        self.frame.clear();
+        self.render();
+        self.damage = pending;
+        for (w, d) in self.windows.iter_mut().zip(dirty) { w.dirty = d; }
+        self.statics_dirty = statics;
+        &self.frame
     }
 
     /// Write the frame as a binary PPM.
-    pub fn screenshot(&self, path: &str) -> io::Result<()> {
+    pub fn screenshot(&mut self, path: &str) -> io::Result<()> {
+        self.cpu_frame();
         let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
         out.reserve(self.frame.len() * 3);
         for &p in &self.frame { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
         std::fs::write(path, out)
     }
+
+    /// A window with no client behind it (tests): content from `f(x, y)`, mapped,
+    /// raised and focused.
+    #[cfg(test)]
+    pub fn test_window(&mut self, id: u32, title: &str, x: i32, y: i32, w: i32, h: i32, f: impl Fn(i32, i32) -> u32) {
+        let layer = self.next_layer;
+        self.next_layer += 1;
+        let mut win = Window { client: usize::MAX, id, layer, title: title.into(), x, y, w, h,
+            surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: true };
+        win.alloc();
+        self.windows.push(win);
+        self.test_paint(id, Rect::new(0, 0, w, h), f);
+        let i = self.windows.len() - 1;
+        self.redecorate(i);
+        self.set_focus(Some((usize::MAX, id)));
+        self.damage(self.windows[i].frame());
+    }
+
+    /// Change part of a test window's content, as a Commit would.
+    #[cfg(test)]
+    pub fn test_paint(&mut self, id: u32, r: Rect, f: impl Fn(i32, i32) -> u32) {
+        let i = self.win((usize::MAX, id)).unwrap();
+        let win = &mut self.windows[i];
+        let fw = win.frame().w;
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() { win.surface[((y + BORDER + TITLE) * fw + x + BORDER) as usize] = f(x, y); }
+        }
+        win.mark(r.offset(BORDER, BORDER + TITLE));
+        let sr = r.offset(win.x, win.y);
+        self.damage(sr);
+    }
+
+    #[cfg(test)]
+    pub fn test_destroy(&mut self, id: u32) { self.remove_window((usize::MAX, id)); }
 }

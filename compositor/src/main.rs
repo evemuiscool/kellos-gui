@@ -66,6 +66,19 @@ fn spawn(argv: &[String]) {
     }
 }
 
+/// Put what changed on screen.
+fn show(comp: &mut Comp, be: &mut dyn Backend) {
+    if be.composites() {
+        if comp.has_damage() {
+            be.present_scene(&comp.scene());
+            comp.scene_done();
+        }
+    } else {
+        let r = comp.render();
+        if !r.is_empty() { be.present(comp.frame(), &r); }
+    }
+}
+
 fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
     let path = proto::socket_path();
     let listener = Socket::listen(&path)?;
@@ -80,8 +93,7 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
     // The script's first step runs right away.
     let mut script_wait: Option<Duration> = script.as_ref().map(|_| Duration::ZERO);
     loop {
-        let r = comp.render();
-        if !r.is_empty() { be.present(comp.frame(), &r); }
+        show(&mut comp, be.as_mut());
         // Children that exited (clients we started).
         while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
 
@@ -114,8 +126,7 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
                     script::Action::Input(i) => comp.input(i),
                     script::Action::Spawn(argv) => spawn(&argv),
                     script::Action::Screenshot(p) => {
-                        let r = comp.render();
-                        if !r.is_empty() { be.present(comp.frame(), &r); }
+                        show(&mut comp, be.as_mut());
                         match comp.screenshot(&p) {
                             Ok(()) => eprintln!("compositor: screenshot {}", p),
                             Err(e) => eprintln!("compositor: screenshot {}: {}", p, e),

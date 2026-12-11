@@ -32,12 +32,14 @@ compositor --vk-list                                # what Vulkan sees (changes 
 ```
 
 The Vulkan backend (`--backend vk`, tried first by the default `auto`) drives the
-monitor through VK_KHR_display, with no window system. Compositing stays on the CPU.
-Damaged rectangles go to a staging buffer and then into a canvas image, which is
-blitted (scaled, nearest) into each swapchain image. At 4K the desktop is 1920x1080
-at scale 2. The Vulkan loader is opened at run time, so the compositor is a dynamically
-linked glibc binary; `cargo test -p compositor` checks the upload and blit on every
-Vulkan device the host has.
+monitor through VK_KHR_display, with no window system, and composites on the GPU: each
+window surface (decorations included), the background and the cursor live in their own
+texture; only changed rectangles are uploaded, and every frame draws them as quads,
+scaled by an integer with exact texel fetches. Moving windows or the cursor uploads
+nothing. At 4K the desktop is 1920x1080 at scale 2. The Vulkan loader is opened at run
+time, so the compositor is a dynamically linked glibc binary; `cargo test -p compositor`
+checks on every Vulkan device the host has that the GPU draws exactly what the CPU
+compositor does. The shaders' SPIR-V is committed; `tools/build-shaders.sh` rebuilds it.
 
 On rust-os, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
 the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
@@ -55,13 +57,13 @@ Drag a window by its title bar; the X closes it.
 
 ## Status
 
-- Software compositing with damage tracking; backends: Vulkan (VK_KHR_display) +
-  evdev, fbdev + evdev, host window (winit + softbuffer), headless ✅
+- Compositing on the GPU (Vulkan, VK_KHR_display) or in software with damage
+  tracking (fbdev, host window via winit + softbuffer, headless); evdev input ✅
 - Runs on rust-os (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
 - Server-side decorations, focus, raise, move, close, implicit pointer grab ✅
 - Keyboard: evdev codes + US-layout text and modifiers to the focused window ✅
-- Runs on rust-os on bare metal (fbdev) ✅; Vulkan backend on the RTX 2080 Ti: written,
-  tested on the host GPU offscreen, not yet booted 🔶
+- Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti ✅ (GPU
+  compositing: tested on the host GPU offscreen, not yet booted 🔶)
 - Resizing, a fuller toolkit, a terminal (rust-os needs PTYs first) ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).
