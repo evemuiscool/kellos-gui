@@ -9,8 +9,8 @@
 #
 # On rust-os: /disk/gui/compositor --exec /disk/gui/demo   (Ctrl+Alt+Backspace quits)
 set -euo pipefail
+img=$(realpath -m "${1:-$(dirname "$0")/../../rust-os/disk.img}")
 cd "$(dirname "$0")/.."
-img=${1:-../rust-os/disk.img}
 [ -f "$img" ] || { echo "install-rustos: no image $img" >&2; exit 1; }
 tools/build-rustos.sh >/dev/null
 debugfs=$(command -v debugfs || echo /sbin/debugfs)
