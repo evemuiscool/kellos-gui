@@ -57,7 +57,7 @@ shot() { m "screendump $out/$1.ppm"; sleep 0.5; convert "$out/$1.ppm" "$out/$1.p
 sleep "${BOOT_WAIT:-10}"
 shot shot0-console
 if [ "${GUI_APP:-demo}" = boot ]; then
-    # No typing at the console: the login shell's profile starts the GUI after 2 s.
+    # No typing at the console: the login shell's profile starts the GUI at once.
     sleep 6
     typeline 'echo booted into $(tty); stty size'
     sleep 2
