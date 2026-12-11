@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Static (glibc, crt-static) release builds of the compositor and apps, for rust-os:
-# no shared libraries needed on its disk. Output: target/rustos/bin/.
+# Release builds for rust-os. Output: target/rustos/bin/.
+#
+#   demo        static (glibc, crt-static): needs nothing on rust-os's disk.
+#   compositor  dynamically linked against the host's glibc, because its Vulkan backend
+#               dlopens libvulkan.so.1 and the GPU driver, which a static glibc binary
+#               can't do. rust-os needs glibc on its disk (install-rustos.sh sees to it).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu \
-    --target-dir target/rustos -p compositor -p demo
+    --target-dir target/rustos -p demo
+cargo build --release --target-dir target/rustos-dyn -p compositor
 mkdir -p target/rustos/bin
-for p in compositor demo; do cp target/rustos/x86_64-unknown-linux-gnu/release/$p target/rustos/bin/; done
+cp target/rustos/x86_64-unknown-linux-gnu/release/demo target/rustos/bin/
+cp target/rustos-dyn/release/compositor target/rustos/bin/
 ls -la target/rustos/bin

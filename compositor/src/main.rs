@@ -1,10 +1,14 @@
 //! The rust-os GUI compositor (display server).
 //!
-//!   compositor [--backend fb|headless|host] [--fb /dev/fb0] [--size WxH]
-//!              [--script FILE] [--exec PROGRAM]...
+//!   compositor [--backend auto|vk|fb|headless|host] [--fb /dev/fb0] [--size WxH]
+//!              [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...
+//!   compositor --vk-list
 //!
-//! fb (default): /dev/fb0 and /dev/input/event*. headless: no screen (scripts,
-//! screenshots). host: a window on the host desktop (built with --features host).
+//! vk: Vulkan to the monitor (VK_KHR_display) at the largest mode or --mode, the
+//! desktop --scale times smaller (default mode height / 1080), evdev input.
+//! fb: /dev/fb0 and /dev/input/event*. auto (default): vk, else fb. headless: no screen
+//! (scripts, screenshots). host: a window on the host desktop (--features host).
+//! --vk-list prints the GPUs, displays and modes Vulkan sees and exits.
 //! --exec starts a client once the socket is up (repeatable). Clients find the socket
 //! through $GUI_SOCKET (set for the programs started here) or at /tmp/gui-0.
 //! Ctrl+Alt+Backspace quits.
@@ -19,25 +23,32 @@ use proto::Socket;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-struct Opts { backend: String, fb: String, size: (i32, i32), script: Option<String>, exec: Vec<String> }
+struct Opts { backend: String, fb: String, size: (i32, i32), mode: Option<(u32, u32)>, scale: Option<u32>, script: Option<String>, exec: Vec<String> }
 
 fn usage() -> ! {
-    eprintln!("usage: compositor [--backend fb|headless|host] [--fb DEV] [--size WxH] [--script FILE] [--exec PROGRAM]...");
+    eprintln!("usage: compositor [--backend auto|vk|fb|headless|host] [--fb DEV] [--size WxH] [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...");
+    eprintln!("       compositor --vk-list");
     std::process::exit(2);
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { backend: "fb".into(), fb: "/dev/fb0".into(), size: (1280, 800), script: None, exec: Vec::new() };
+    let mut o = Opts { backend: "auto".into(), fb: "/dev/fb0".into(), size: (1280, 800), mode: None, scale: None, script: None, exec: Vec::new() };
+    let wxh = |v: String| -> (i32, i32) {
+        let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
+        (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()))
+    };
     let mut a = std::env::args().skip(1);
     while let Some(arg) = a.next() {
         let mut val = || a.next().unwrap_or_else(|| usage());
         match arg.as_str() {
             "--backend" => o.backend = val(),
             "--fb" => o.fb = val(),
-            "--size" => {
-                let v = val();
-                let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
-                o.size = (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()));
+            "--size" => o.size = wxh(val()),
+            "--mode" => { let (w, h) = wxh(val()); o.mode = Some((w as u32, h as u32)); }
+            "--scale" => o.scale = Some(val().parse().ok().filter(|&n| (1..=8).contains(&n)).unwrap_or_else(|| usage())),
+            "--vk-list" => {
+                if let Err(e) = backend::vk::list() { eprintln!("compositor: {}", e); std::process::exit(1); }
+                std::process::exit(0);
             }
             "--script" => o.script = Some(val()),
             "--exec" => o.exec.push(val()),
@@ -126,10 +137,21 @@ fn main() {
     let o = parse();
     // The console must come back even if we crash.
     let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |i| { backend::fb::restore_console(); hook(i) }));
+    std::panic::set_hook(Box::new(move |i| { backend::console::restore(); hook(i) }));
     // A client dying mid-send must not kill us.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let r = match o.backend.as_str() {
+        "vk" | "auto" => {
+            let vo = backend::vk::Opts { mode: o.mode, scale: o.scale };
+            match backend::vk::Vk::open(&vo) {
+                Ok(vk) => run(Box::new(vk), o),
+                Err(e) if o.backend == "auto" => {
+                    eprintln!("compositor: no Vulkan display ({}), using {}", e, o.fb);
+                    backend::fb::Fb::open(&o.fb).and_then(|fb| run(Box::new(fb), o))
+                }
+                Err(e) => Err(e),
+            }
+        }
         "fb" => backend::fb::Fb::open(&o.fb).and_then(|fb| run(Box::new(fb), o)),
         "headless" => {
             let (w, h) = o.size;

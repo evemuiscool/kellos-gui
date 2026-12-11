@@ -4,7 +4,10 @@ use gfx::Rect;
 use std::os::fd::RawFd;
 use std::time::Duration;
 
+pub mod console;
+pub mod evdev;
 pub mod fb;
+pub mod vk;
 pub mod headless;
 #[cfg(feature = "host")]
 pub mod host;

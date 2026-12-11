@@ -10,7 +10,8 @@ gfx/         rectangles, a canvas, the Terminus 8x16 font
 client/      what apps use: Connection, Window, events; ui.rs: buttons, labels, text fields
 compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
-tools/       ppm2png.py (screenshots), build-rustos.sh (static binaries for rust-os),
+tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
+             install-rustos.sh (put them on a rust-os disk image),
              qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)
 ```
 
@@ -23,9 +24,20 @@ cargo run -p compositor --features host -- --backend host --size 1280x800 --exec
 # No screen at all, driven by a script, with screenshots:
 cargo run -p compositor -- --backend headless --size 1024x640 --script tests/demo.script
 python3 tools/ppm2png.py target/shot2.ppm shot2.png
-# A Linux text console or rust-os: /dev/fb0 + /dev/input/event*
+# rust-os or a Linux text console: Vulkan to the monitor if there is one, else /dev/fb0;
+# /dev/input/event* for input
 compositor --exec demo
+compositor --mode 2560x1440 --scale 1 --exec demo   # pick the mode and the scale
+compositor --vk-list                                # what Vulkan sees (changes nothing)
 ```
+
+The Vulkan backend (`--backend vk`, tried first by the default `auto`) drives the
+monitor through VK_KHR_display, with no window system. Compositing stays on the CPU.
+Damaged rectangles go to a staging buffer and then into a canvas image, which is
+blitted (scaled, nearest) into each swapchain image. At 4K the desktop is 1920x1080
+at scale 2. The Vulkan loader is opened at run time, so the compositor is a dynamically
+linked glibc binary; `cargo test -p compositor` checks the upload and blit on every
+Vulkan device the host has.
 
 On rust-os, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
 the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
@@ -34,20 +46,22 @@ the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
 tools/qemu-rustos.sh            # rust-os checked out at ../rust-os
 ```
 
-On rust-os by hand: `tools/build-rustos.sh` makes static binaries in target/rustos/bin;
-put them on its disk and run `/disk/gui/compositor --exec /disk/gui/demo`.
+On rust-os by hand: `tools/install-rustos.sh ../rust-os/disk.img` builds the binaries
+and puts them (and glibc, if missing) on the disk. For the Vulkan backend run rust-os's
+`tools/install-vulkan.sh` on it too. Then run `/disk/gui/compositor --exec /disk/gui/demo`.
 
 Ctrl+Alt+Backspace quits the compositor. Alt+Tab cycles windows, Alt+F4 closes one.
 Drag a window by its title bar; the X closes it.
 
 ## Status
 
-- Software compositing with damage tracking; backends: fbdev + evdev, host window
-  (winit + softbuffer), headless ✅
+- Software compositing with damage tracking; backends: Vulkan (VK_KHR_display) +
+  evdev, fbdev + evdev, host window (winit + softbuffer), headless ✅
 - Runs on rust-os (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
 - Server-side decorations, focus, raise, move, close, implicit pointer grab ✅
 - Keyboard: evdev codes + US-layout text and modifiers to the focused window ✅
-- Vulkan backend for the RTX 2080 Ti (VK_KHR_display) ❌
+- Runs on rust-os on bare metal (fbdev) ✅; Vulkan backend on the RTX 2080 Ti: written,
+  tested on the host GPU offscreen, not yet booted 🔶
 - Resizing, a fuller toolkit, a terminal (rust-os needs PTYs first) ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).

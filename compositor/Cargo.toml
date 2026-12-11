@@ -13,3 +13,4 @@ proto.workspace = true
 gfx.workspace = true
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
+ash = "0.38"
