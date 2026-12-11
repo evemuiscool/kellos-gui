@@ -27,8 +27,9 @@
 //! after such an Attach (no blank frame in between); dragging a left or top edge keeps
 //! the opposite edge where it was.
 //!
-//! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Alt+Tab focuses
-//! the next window, Alt+F4 asks the focused one to close.
+//! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Ctrl+Alt+T asks
+//! for a new terminal (`new_terminal`), Alt+Tab focuses the next window, Alt+F4 asks the
+//! focused one to close.
 use crate::keymap::{self, Mods};
 use gfx::{rgb, Canvas, Color, Rect};
 use proto::{Event, Request, Socket};
@@ -285,6 +286,8 @@ pub struct Comp {
     mods: Mods,
     placed: i32,
     pub quit: bool,
+    /// Ctrl+Alt+T was pressed: main starts a terminal and clears this.
+    pub new_terminal: bool,
 }
 
 const CURSOR: [&str; 19] = [
@@ -340,7 +343,7 @@ impl Comp {
             width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
             shape: CursorShape::Arrow, statics_dirty: true, next_layer: 2,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
-            close_hover: None, mods: Mods::default(), placed: 0, quit: false,
+            close_hover: None, mods: Mods::default(), placed: 0, quit: false, new_terminal: false,
         };
         // A vertical gradient.
         c.bg = (0..height).map(|y| {
@@ -773,6 +776,10 @@ impl Comp {
         if value != 0 {
             let (ctrl, alt) = (m & proto::MOD_CTRL != 0, m & proto::MOD_ALT != 0);
             if ctrl && alt && code == keymap::KEY_BACKSPACE { self.quit = true; return; }
+            if ctrl && alt && code == keymap::KEY_T {
+                if value == 1 { self.new_terminal = true; }
+                return;
+            }
             if alt && code == keymap::KEY_TAB && value == 1 {
                 // Focus the bottom window and raise it (cycles through all of them).
                 if let Some(i) = self.windows.iter().position(|w| w.mapped) {

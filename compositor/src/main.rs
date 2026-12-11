@@ -2,6 +2,7 @@
 //!
 //!   compositor [--backend auto|vk|fb|headless|host] [--fb /dev/fb0] [--size WxH]
 //!              [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...
+//!              [--terminal PROGRAM]
 //!   compositor --vk-list
 //!
 //! vk: Vulkan to the monitor (VK_KHR_display) at the largest mode or --mode, the
@@ -11,6 +12,7 @@
 //! --vk-list prints the GPUs, displays and modes Vulkan sees and exits.
 //! --exec starts a client once the socket is up (repeatable). Clients find the socket
 //! through $GUI_SOCKET (set for the programs started here) or at /tmp/gui-0.
+//! Ctrl+Alt+T starts --terminal (default: `term` in the compositor's own directory).
 //! Ctrl+Alt+Backspace quits.
 mod backend;
 mod comp;
@@ -23,16 +25,16 @@ use proto::Socket;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-struct Opts { backend: String, fb: String, size: (i32, i32), mode: Option<(u32, u32)>, scale: Option<u32>, script: Option<String>, exec: Vec<String> }
+struct Opts { backend: String, fb: String, size: (i32, i32), mode: Option<(u32, u32)>, scale: Option<u32>, script: Option<String>, exec: Vec<String>, terminal: Option<String> }
 
 fn usage() -> ! {
-    eprintln!("usage: compositor [--backend auto|vk|fb|headless|host] [--fb DEV] [--size WxH] [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...");
+    eprintln!("usage: compositor [--backend auto|vk|fb|headless|host] [--fb DEV] [--size WxH] [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]... [--terminal PROGRAM]");
     eprintln!("       compositor --vk-list");
     std::process::exit(2);
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { backend: "auto".into(), fb: "/dev/fb0".into(), size: (1280, 800), mode: None, scale: None, script: None, exec: Vec::new() };
+    let mut o = Opts { backend: "auto".into(), fb: "/dev/fb0".into(), size: (1280, 800), mode: None, scale: None, script: None, exec: Vec::new(), terminal: None };
     let wxh = |v: String| -> (i32, i32) {
         let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
         (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()))
@@ -52,6 +54,7 @@ fn parse() -> Opts {
             }
             "--script" => o.script = Some(val()),
             "--exec" => o.exec.push(val()),
+            "--terminal" => o.terminal = Some(val()),
             _ => usage(),
         }
     }
@@ -87,6 +90,11 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
     let mut comp = Comp::new(w, h);
     eprintln!("compositor: {}x{}, listening on {}", w, h, path);
     let mut script = match &o.script { Some(p) => Some(script::Script::load(p)?), None => None };
+    // Ctrl+Alt+T's program: --terminal, else `term` beside this executable.
+    let terminal = o.terminal.clone().or_else(|| {
+        let t = std::env::current_exe().ok()?.with_file_name("term");
+        t.is_file().then(|| t.to_string_lossy().into_owned())
+    });
     for e in &o.exec { spawn(&e.split_whitespace().map(String::from).collect::<Vec<_>>()); }
     let mut inputs = Vec::new();
     let mut actions = Vec::new();
@@ -138,6 +146,12 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
         }
         comp.reap_dead();
         if comp.quit { break; }
+        if std::mem::take(&mut comp.new_terminal) {
+            match &terminal {
+                Some(t) => spawn(&t.split_whitespace().map(String::from).collect::<Vec<_>>()),
+                None => eprintln!("compositor: Ctrl+Alt+T: no terminal (--terminal PROGRAM)"),
+            }
+        }
     }
     let _ = std::fs::remove_file(&path);
     eprintln!("compositor: bye");

@@ -4,6 +4,7 @@ use proto::{MOD_ALT, MOD_CAPS, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 pub const KEY_ESC: u32 = 1;
 pub const KEY_BACKSPACE: u32 = 14;
 pub const KEY_TAB: u32 = 15;
+pub const KEY_T: u32 = 20;
 pub const KEY_ENTER: u32 = 28;
 pub const KEY_LEFTCTRL: u32 = 29;
 pub const KEY_LEFTSHIFT: u32 = 42;

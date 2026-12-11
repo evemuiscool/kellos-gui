@@ -6,6 +6,8 @@
 #   tools/qemu-rustos.sh [RUST_OS_DIR]     (default ../rust-os)
 #   GUI_APP=term tools/qemu-rustos.sh       the terminal instead: commands in bash, a
 #                                           resize by the window's corner
+#   GUI_APP=boot tools/qemu-rustos.sh       boot straight into the GUI (gui-autostart.sh),
+#                                           Ctrl+Alt+T, then back to the console
 #
 # Output: target/qemu/shot*.png and target/qemu/serial.log. The binaries go to /disk/gui
 # on a copy of rust-os's disk.img (target/qemu/disk.img); rust-os's own is not touched.
@@ -20,7 +22,8 @@ rm -f "$out"/shot*.p?m "$out"/shot*.png
 (cd "$os" && cargo build -q 2>/dev/null)
 # The disk: a copy of rust-os's, with the GUI on it.
 cp "$os/disk.img" "$out/disk.img"
-tools/install-rustos.sh "$out/disk.img" >/dev/null
+if [ "${GUI_APP:-demo}" = boot ]; then tools/install-rustos.sh "$out/disk.img" >/dev/null
+else tools/install-rustos.sh --no-autostart "$out/disk.img" >/dev/null; fi
 
 mon=$out/mon.sock
 rm -f "$mon" "$out/q.pid"
@@ -53,6 +56,22 @@ shot() { m "screendump $out/$1.ppm"; sleep 0.5; convert "$out/$1.ppm" "$out/$1.p
 
 sleep "${BOOT_WAIT:-10}"
 shot shot0-console
+if [ "${GUI_APP:-demo}" = boot ]; then
+    # No typing at the console: the login shell's profile starts the GUI after 2 s.
+    sleep 6
+    typeline 'echo booted into $(tty); stty size'
+    sleep 2
+    shot shot1-autostart
+    m "sendkey ctrl-alt-t"; sleep 3
+    typeline "echo second terminal"
+    sleep 2
+    shot shot2-ctrl-alt-t
+    m "sendkey ctrl-alt-backspace"; sleep 2
+    typeline "cat /tmp/gui.log"
+    sleep 2
+    shot shot3-console
+    exit 0
+fi
 if [ "${GUI_APP:-demo}" = term ]; then
     typeline "/disk/gui/compositor --exec /disk/gui/term 2>/tmp/gui.log"
     sleep 6
