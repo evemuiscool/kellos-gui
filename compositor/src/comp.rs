@@ -27,10 +27,17 @@
 //! after such an Attach (no blank frame in between); dragging a left or top edge keeps
 //! the opposite edge where it was.
 //!
+//! The taskbar (panel.rs) sits along the bottom above the windows: the launcher menu,
+//! a button per window (click: focus it; on the focused window: minimise it; on a
+//! minimised one: bring it back), the clock. Windows are placed and moved so their
+//! title bars stay above it.
+//!
 //! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Ctrl+Alt+T asks
-//! for a new terminal (`new_terminal`), Alt+Tab focuses the next window, Alt+F4 asks the
-//! focused one to close.
+//! for a new terminal (`new_terminal`), Alt+Tab focuses the next window (bringing back
+//! a minimised one), Alt+F4 asks the focused one to close, Super opens the launcher
+//! menu and Esc closes it.
 use crate::keymap::{self, Mods};
+use crate::panel::{Item, Panel, Task, PANEL_H};
 use gfx::{rgb, Canvas, Color, Rect};
 use proto::{Event, Request, Socket};
 use std::io;
@@ -109,6 +116,8 @@ struct Window {
     dirty: Vec<Rect>,
     buffer: Option<Buffer>,
     mapped: bool,
+    /// Hidden by its taskbar button (still mapped: it keeps its button).
+    minimized: bool,
     /// Size asked for with Configure and not yet attached (one in flight at a time).
     configured: Option<(i32, i32)>,
     /// Size the current resize drag wants (sent when nothing is in flight).
@@ -138,8 +147,11 @@ enum Hit { Content, Title, Close, Resize(u8) }
 impl Window {
     fn new(client: usize, id: u32, layer: u64, title: String, x: i32, y: i32, w: i32, h: i32) -> Window {
         Window { client, id, layer, title, x, y, w, h, surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: false,
-            configured: None, want: None, anchor_right: None, anchor_bottom: None }
+            minimized: false, configured: None, want: None, anchor_right: None, anchor_bottom: None }
     }
+
+    /// On screen: mapped and not minimised.
+    fn shown(&self) -> bool { self.mapped && !self.minimized }
 
     /// The frame and the resize grip around it.
     fn grip(&self) -> Rect { let f = self.frame(); Rect::new(f.x - GRIP, f.y - GRIP, f.w + 2 * GRIP, f.h + 2 * GRIP) }
@@ -230,6 +242,10 @@ pub struct Scene<'a> { pub layers: Vec<Layer<'a>> }
 
 pub const BACKGROUND_LAYER: u64 = 0;
 pub const CURSOR_LAYER: u64 = 1;
+pub const PANEL_LAYER: u64 = 2;
+pub const MENU_LAYER: u64 = 3;
+/// Window layers count up from here.
+const FIRST_WINDOW_LAYER: u64 = 4;
 
 struct Client { sock: Socket, name: String, dead: bool }
 
@@ -288,6 +304,9 @@ pub struct Comp {
     pub quit: bool,
     /// Ctrl+Alt+T was pressed: main starts a terminal and clears this.
     pub new_terminal: bool,
+    pub panel: Panel,
+    /// Programs picked in the launcher menu, for main to start.
+    pub launch: Vec<Vec<String>>,
 }
 
 const CURSOR: [&str; 19] = [
@@ -341,10 +360,12 @@ impl Comp {
     pub fn new(width: i32, height: i32) -> Comp {
         let mut c = Comp {
             width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
-            shape: CursorShape::Arrow, statics_dirty: true, next_layer: 2,
+            shape: CursorShape::Arrow, statics_dirty: true, next_layer: FIRST_WINDOW_LAYER,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
             close_hover: None, mods: Mods::default(), placed: 0, quit: false, new_terminal: false,
+            panel: Panel::new(width, height, PANEL_LAYER, MENU_LAYER), launch: Vec::new(),
         };
+        c.refresh_panel();
         // A vertical gradient.
         c.bg = (0..height).map(|y| {
             let t = y * 255 / height.max(1);
@@ -356,6 +377,8 @@ impl Comp {
     }
 
     fn screen(&self) -> Rect { Rect::new(0, 0, self.width, self.height) }
+    /// Height of the screen above the taskbar.
+    fn work_h(&self) -> i32 { self.height - PANEL_H }
     fn damage(&mut self, r: Rect) {
         let r = r.intersect(&self.screen());
         if !r.is_empty() { self.damage.push(r); }
@@ -446,7 +469,7 @@ impl Comp {
                 let n = self.placed % 10;
                 self.placed += 1;
                 let x = (48 + n * 32).min((self.width - width as i32 - BORDER).max(BORDER));
-                let y = (48 + TITLE + n * 32).min((self.height - height as i32 - BORDER).max(TITLE + BORDER));
+                let y = (48 + TITLE + n * 32).min((self.work_h() - height as i32 - BORDER).max(TITLE + BORDER));
                 let layer = self.next_layer;
                 self.next_layer += 1;
                 let mut w = Window::new(client, id, layer, title, x, y, width as i32, height as i32);
@@ -458,6 +481,7 @@ impl Comp {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
                 self.windows[i].title = title;
                 self.redecorate(i);
+                if self.windows[i].mapped { self.refresh_panel(); }
             }
             Request::Attach { id, width, height, stride } => {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
@@ -490,7 +514,7 @@ impl Comp {
                 let first = !win.mapped;
                 win.mapped = true;
                 let screen_r = if first { win.frame() } else { r.offset(win.x, win.y) };
-                self.damage(screen_r);
+                if !win.minimized { self.damage(screen_r); }
                 self.send(client, Event::FrameDone { id });
                 if first {
                     self.raise(i);
@@ -509,15 +533,16 @@ impl Comp {
     fn remove_window(&mut self, key: (usize, u32)) {
         let Some(i) = self.win(key) else { return };
         let w = self.windows.remove(i);
-        if w.mapped { self.damage(w.frame()); }
+        if w.shown() { self.damage(w.frame()); }
         if self.hover == Some(key) { self.hover = None; }
         if self.close_hover == Some(key) { self.close_hover = None; }
         if self.drag.is_some_and(|d| d.key() == key) { self.drag = None; self.update_cursor(); }
         if self.focus == Some(key) {
             self.focus = None;
-            let top = self.windows.iter().rev().find(|w| w.mapped).map(|w| (w.client, w.id));
+            let top = self.windows.iter().rev().find(|w| w.shown()).map(|w| (w.client, w.id));
             self.set_focus(top);
         }
+        if w.mapped { self.refresh_panel(); }
         self.update_hover();
     }
 
@@ -534,7 +559,7 @@ impl Comp {
         win.alloc();
         self.redecorate(i);
         let new_frame = self.windows[i].frame();
-        if self.windows[i].mapped { self.damage(old_frame); self.damage(new_frame); }
+        if self.windows[i].shown() { self.damage(old_frame); self.damage(new_frame); }
         // The pointer may now be over something else.
         self.update_hover();
     }
@@ -610,7 +635,94 @@ impl Comp {
                 self.send(new.0, Event::Focus { id: new.1, focused: true });
             }
         }
+        self.refresh_panel();
     }
+
+    /// Hide window i (its taskbar button stays); focus goes to the top window left.
+    fn minimize(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        if w.minimized { return; }
+        w.minimized = true;
+        let (key, f) = ((w.client, w.id), w.frame());
+        self.damage(f);
+        if self.focus == Some(key) {
+            let top = self.windows.iter().rev().find(|w| w.shown()).map(|w| (w.client, w.id));
+            self.set_focus(top); // None: nothing has the keyboard
+        }
+        self.refresh_panel();
+        self.update_hover();
+    }
+
+    /// Show window i again (if minimised), on top and focused.
+    fn restore(&mut self, i: usize) {
+        self.windows[i].minimized = false;
+        let key = (self.windows[i].client, self.windows[i].id);
+        self.damage(self.windows[i].frame());
+        self.raise(i);
+        self.set_focus(Some(key));
+        self.refresh_panel();
+        self.update_hover();
+    }
+
+    // ---------- taskbar ----------
+
+    /// Redraw the taskbar for the windows (in the order they were made), focus and hover.
+    fn refresh_panel(&mut self) {
+        let mut ws: Vec<&Window> = self.windows.iter().filter(|w| w.mapped).collect();
+        ws.sort_by_key(|w| w.layer);
+        let tasks: Vec<Task> = ws.iter().map(|w| Task {
+            key: (w.client, w.id), title: w.title.clone(), focused: self.focus == Some((w.client, w.id)), minimized: w.minimized,
+        }).collect();
+        let r = self.panel.draw(&tasks);
+        self.damage(r);
+    }
+
+    fn toggle_menu(&mut self) {
+        if self.panel.menu_open() { self.close_menu(); return; }
+        let r = self.panel.open_menu();
+        self.damage(r);
+        self.refresh_panel();
+    }
+
+    fn close_menu(&mut self) {
+        if let Some(r) = self.panel.close_menu() {
+            self.damage(r);
+            self.refresh_panel();
+        }
+    }
+
+    /// A left press on the taskbar or the menu.
+    fn panel_click(&mut self, item: Item) {
+        match item {
+            Item::Launcher => self.toggle_menu(),
+            Item::Entry(n) => {
+                if let Some(app) = self.panel.apps.get(n) { self.launch.push(app.argv.clone()); }
+                self.close_menu();
+            }
+            Item::Task(key) => {
+                let Some(i) = self.win(key) else { return };
+                let on_top = self.windows.iter().rposition(|w| w.shown()) == Some(i);
+                if self.windows[i].minimized {
+                    self.restore(i);
+                } else if self.focus == Some(key) && on_top {
+                    self.minimize(i);
+                } else {
+                    self.raise(i);
+                    self.set_focus(Some(key));
+                    self.update_hover();
+                }
+            }
+            Item::Bar | Item::Clock | Item::Menu => {}
+        }
+    }
+
+    /// The clock changed minute: redraw it.
+    pub fn tick(&mut self) {
+        if self.panel.tick() { self.refresh_panel(); }
+    }
+
+    /// When `tick` next has something to do.
+    pub fn next_tick(&self) -> std::time::Duration { self.panel.next_tick() }
 
     /// Redraw window i's title bar for the current focus and hover.
     fn redecorate(&mut self, i: usize) {
@@ -618,13 +730,14 @@ impl Comp {
         let (focused, hover) = (self.focus == Some(key), self.close_hover == Some(key));
         self.windows[i].decorate(focused, hover);
         let r = self.windows[i].title_bar();
-        if self.windows[i].mapped { self.damage(r); }
+        if self.windows[i].shown() { self.damage(r); }
     }
 
-    /// The topmost mapped window whose frame (or resize grip) is under (x, y), and
-    /// what of it.
+    /// The topmost window on screen whose frame (or resize grip) is under (x, y), and
+    /// what of it; none where the taskbar or its menu is.
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, Hit)> {
-        self.windows.iter().enumerate().rev().filter(|(_, w)| w.mapped).find_map(|(i, w)| w.hit(x, y).map(|h| (i, h)))
+        if self.panel.hit(x, y).is_some() { return None; }
+        self.windows.iter().enumerate().rev().filter(|(_, w)| w.shown()).find_map(|(i, w)| w.hit(x, y).map(|h| (i, h)))
     }
 
     /// The cursor for the drag or what the pointer is over.
@@ -674,7 +787,7 @@ impl Comp {
                 let old = self.windows[i].frame();
                 // Keep the title bar reachable.
                 self.windows[i].x = (x - dx).clamp(-self.windows[i].w + 40, self.width - 40);
-                self.windows[i].y = (y - dy).clamp(TITLE + BORDER, self.height - 8);
+                self.windows[i].y = (y - dy).clamp(TITLE + BORDER, self.work_h() - 8);
                 let new = self.windows[i].frame();
                 self.damage(old);
                 self.damage(new);
@@ -688,6 +801,12 @@ impl Comp {
     fn update_hover(&mut self) {
         let (x, y) = (self.cx, self.cy);
         self.update_cursor();
+        let item = if self.drag.is_none() { self.panel.hit(x, y) } else { None };
+        if item != self.panel.hover {
+            self.panel.hover = item;
+            self.refresh_panel();
+            if let Some(r) = self.panel.draw_menu() { self.damage(r); }
+        }
         let under = self.window_at(x, y);
         let close = under.filter(|&(_, h)| h == Hit::Close).map(|(i, _)| (self.windows[i].client, self.windows[i].id));
         if close != self.close_hover {
@@ -718,6 +837,12 @@ impl Comp {
         if pressed { self.buttons |= bit } else { self.buttons &= !bit }
         if pressed {
             if self.drag.is_none() {
+                let item = self.panel.hit(self.cx, self.cy);
+                if !matches!(item, Some(Item::Menu | Item::Entry(_) | Item::Launcher)) { self.close_menu(); }
+                if let Some(item) = item {
+                    if code == proto::BTN_LEFT { self.panel_click(item); }
+                    return;
+                }
                 let Some((i, hit)) = self.window_at(self.cx, self.cy) else {
                     return;
                 };
@@ -782,11 +907,15 @@ impl Comp {
             }
             if alt && code == keymap::KEY_TAB && value == 1 {
                 // Focus the bottom window and raise it (cycles through all of them).
-                if let Some(i) = self.windows.iter().position(|w| w.mapped) {
-                    let key = (self.windows[i].client, self.windows[i].id);
-                    self.raise(i);
-                    self.set_focus(Some(key));
-                }
+                if let Some(i) = self.windows.iter().position(|w| w.mapped) { self.restore(i); }
+                return;
+            }
+            if code == keymap::KEY_LEFTMETA || code == keymap::KEY_RIGHTMETA {
+                if value == 1 { self.toggle_menu(); }
+                return;
+            }
+            if code == keymap::KEY_ESC && self.panel.menu_open() {
+                if value == 1 { self.close_menu(); }
                 return;
             }
             if alt && code == keymap::KEY_F4 && value == 1 {
@@ -822,7 +951,11 @@ impl Comp {
                 for y in r.y..r.bottom() { c.fill(Rect::new(r.x, y, r.w, 1), self.bg[y as usize]); }
                 for win in &self.windows {
                     let f = win.frame();
-                    if win.mapped && !f.intersect(r).is_empty() { c.blit(f.x, f.y, &win.surface, f.w, f.h, f.w as usize); }
+                    if win.shown() && !f.intersect(r).is_empty() { c.blit(f.x, f.y, &win.surface, f.w, f.h, f.w as usize); }
+                }
+                for s in std::iter::once(&self.panel.bar).chain(self.panel.menu.as_ref()) {
+                    let f = s.rect;
+                    if !f.intersect(r).is_empty() { c.blit(f.x, f.y, &s.px, f.w, f.h, f.w as usize); }
                 }
                 self.draw_cursor(&mut c);
             }
@@ -830,6 +963,8 @@ impl Comp {
         self.frame = frame;
         // Nobody wants the surfaces' changes here.
         for win in &mut self.windows { win.dirty.clear(); }
+        self.panel.bar.dirty.clear();
+        if let Some(m) = self.panel.menu.as_mut() { m.dirty.clear(); }
         self.statics_dirty = false;
         damage
     }
@@ -846,9 +981,13 @@ impl Comp {
         let all = |w: i32, h: i32| if self.statics_dirty { vec![Rect::new(0, 0, w, h)] } else { Vec::new() };
         let mut layers = vec![Layer { id: BACKGROUND_LAYER, rect: self.screen(), tex_w: 1, tex_h: self.height,
             pixels: &self.bg, dirty: all(1, self.height), opaque: true }];
-        for w in self.windows.iter().filter(|w| w.mapped) {
+        for w in self.windows.iter().filter(|w| w.shown()) {
             let f = w.frame();
             layers.push(Layer { id: w.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &w.surface, dirty: w.dirty.clone(), opaque: true });
+        }
+        for s in std::iter::once(&self.panel.bar).chain(self.panel.menu.as_ref()) {
+            let f = s.rect;
+            layers.push(Layer { id: s.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &s.px, dirty: s.dirty.clone(), opaque: true });
         }
         layers.push(Layer { id: CURSOR_LAYER, rect: self.cursor_rect(), tex_w: self.cursor_w, tex_h: self.cursor_h, pixels: &self.cursor,
             dirty: all(self.cursor_w, self.cursor_h), opaque: false });
@@ -858,8 +997,10 @@ impl Comp {
     /// The scene was shown: forget damage and the surfaces' changes.
     pub fn scene_done(&mut self) {
         self.damage.clear();
-        // Unmapped windows keep theirs: they are not in a scene yet.
-        for win in self.windows.iter_mut().filter(|w| w.mapped) { win.dirty.clear(); }
+        // Windows not on screen keep theirs: they are not in a scene yet.
+        for win in self.windows.iter_mut().filter(|w| w.shown()) { win.dirty.clear(); }
+        self.panel.bar.dirty.clear();
+        if let Some(m) = self.panel.menu.as_mut() { m.dirty.clear(); }
         self.statics_dirty = false;
     }
 
@@ -868,11 +1009,14 @@ impl Comp {
     pub fn cpu_frame(&mut self) -> &[u32] {
         let pending = self.damage.clone();
         let dirty: Vec<Vec<Rect>> = self.windows.iter().map(|w| w.dirty.clone()).collect();
+        let panel_dirty = (self.panel.bar.dirty.clone(), self.panel.menu.as_ref().map(|m| m.dirty.clone()));
         let statics = self.statics_dirty;
         self.frame.clear();
         self.render();
         self.damage = pending;
         for (w, d) in self.windows.iter_mut().zip(dirty) { w.dirty = d; }
+        self.panel.bar.dirty = panel_dirty.0;
+        if let (Some(m), Some(d)) = (self.panel.menu.as_mut(), panel_dirty.1) { m.dirty = d; }
         self.statics_dirty = statics;
         &self.frame
     }
@@ -969,6 +1113,100 @@ mod tests {
     }
 
     fn content(c: &Comp, id: u32) -> Rect { c.windows[c.win((0, id)).unwrap()].content() }
+
+    fn click(c: &mut Comp, r: Rect) {
+        c.input(Input::MoveTo { x: r.x + r.w / 2, y: r.y + r.h / 2 });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
+    }
+
+    fn top_shown(c: &Comp) -> Option<u32> { c.windows.iter().rev().find(|w| w.shown()).map(|w| w.id) }
+
+    #[test]
+    fn taskbar_buttons_focus_minimise_and_restore() {
+        let mut c = Comp::new(800, 600);
+        c.test_window(1, "one", 50, 60, 200, 100, |_, _| 0x111111);
+        c.test_window(2, "two", 100, 120, 200, 100, |_, _| 0x222222);
+        let (k1, k2) = ((usize::MAX, 1), (usize::MAX, 2));
+        let (b1, b2) = (c.panel.button(k1).unwrap(), c.panel.button(k2).unwrap());
+        assert!(b1.x < b2.x, "buttons in the order the windows came");
+        assert!(b1.y >= 600 - PANEL_H);
+        assert_eq!(c.focus, Some(k2));
+
+        // The focused window's button minimises it; focus goes to the other.
+        click(&mut c, b2);
+        assert!(c.windows[c.win(k2).unwrap()].minimized);
+        assert_eq!(c.focus, Some(k1));
+        assert_eq!(top_shown(&c), Some(1));
+        // Nothing of it is hit any more.
+        assert!(c.window_at(75, 100).is_some_and(|(i, _)| c.windows[i].id == 1));
+        assert_eq!(c.window_at(280, 200), None);
+        // Again: back, on top, focused.
+        click(&mut c, b2);
+        assert!(!c.windows[c.win(k2).unwrap()].minimized);
+        assert_eq!((c.focus, top_shown(&c)), (Some(k2), Some(2)));
+        // Another window's button raises and focuses it.
+        click(&mut c, b1);
+        assert_eq!((c.focus, top_shown(&c)), (Some(k1), Some(1)));
+        // Both minimised: nothing has focus; Alt+Tab brings one back.
+        click(&mut c, b1);
+        click(&mut c, b2);
+        assert_eq!((c.focus, top_shown(&c)), (None, None));
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_TAB, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_TAB, value: 0 });
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
+        assert!(c.focus.is_some() && top_shown(&c).is_some());
+        // A closed window's button goes.
+        c.test_destroy(1);
+        assert!(c.panel.button(k1).is_none() && c.panel.button(k2).is_some());
+    }
+
+    #[test]
+    fn launcher_menu() {
+        let mut c = Comp::new(800, 600);
+        c.panel.apps = vec![
+            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()] },
+            crate::panel::App { label: "Demo".into(), argv: vec!["/gui/demo".into()] },
+        ];
+        let launcher = c.panel.launcher();
+        click(&mut c, launcher);
+        assert!(c.panel.menu_open());
+        let e = c.panel.entry(1).unwrap();
+        // Hovering an entry; the menu is over the desktop, not a window.
+        c.input(Input::MoveTo { x: e.x + 5, y: e.y + 5 });
+        assert_eq!(c.panel.hover, Some(Item::Entry(1)));
+        click(&mut c, e);
+        assert_eq!(c.launch, vec![vec!["/gui/demo".to_string()]]);
+        assert!(!c.panel.menu_open());
+        // A click elsewhere closes it; so do Esc and Super again.
+        click(&mut c, launcher);
+        click(&mut c, Rect::new(400, 200, 1, 1));
+        assert!(!c.panel.menu_open());
+        c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 0 });
+        assert!(c.panel.menu_open());
+        c.input(Input::Key { code: keymap::KEY_ESC, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_ESC, value: 0 });
+        assert!(!c.panel.menu_open());
+        assert_eq!(c.launch.len(), 1);
+    }
+
+    #[test]
+    fn new_windows_and_moves_stay_above_the_taskbar() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        f.req(&mut c, Request::CreateWindow { id: 1, width: 300, height: 560, title: "tall".into() }, &[]);
+        f.attach_commit(&mut c, 1, 300, 560);
+        let r = content(&c, 1);
+        assert!(r.y - TITLE >= 0);
+        // Dragging the title bar down stops with it above the taskbar.
+        c.input(Input::MoveTo { x: r.x + 20, y: r.y - 10 });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
+        c.input(Input::MoveTo { x: r.x + 20, y: 599 });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
+        assert!(content(&c, 1).y <= 600 - PANEL_H);
+    }
 
     #[test]
     fn resize_by_edges() {

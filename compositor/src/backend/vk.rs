@@ -749,7 +749,8 @@ mod tests {
                     comp.input(crate::comp::Input::MoveTo { x: w as i32 - 5, y: h as i32 - 3 });
                     let out = draw(&mut gpu, &t, &mut comp, scale);
                     check(&name, "after changes", &out, &mut comp, scale, dw);
-                    assert_eq!(gpu.textures.len(), 2 + 3, "{}: textures left over", name);
+                    // Background, cursor, taskbar and the three windows.
+                    assert_eq!(gpu.textures.len(), 3 + 3, "{}: textures left over", name);
 
                     // Nothing changed: drawing again must give the same frame.
                     let again = draw(&mut gpu, &t, &mut comp, scale);

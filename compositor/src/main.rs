@@ -13,10 +13,12 @@
 //! --exec starts a client once the socket is up (repeatable). Clients find the socket
 //! through $GUI_SOCKET (set for the programs started here) or at /tmp/gui-0.
 //! Ctrl+Alt+T starts --terminal (default: `term` in the compositor's own directory).
-//! Ctrl+Alt+Backspace quits.
+//! Ctrl+Alt+Backspace quits. The taskbar's launcher menu offers the other programs in
+//! the compositor's directory (`term` as Terminal, `demo` as Demo).
 mod backend;
 mod comp;
 mod keymap;
+mod panel;
 mod script;
 
 use backend::Backend;
@@ -61,6 +63,30 @@ fn parse() -> Opts {
     o
 }
 
+/// The launcher menu: the executables beside the compositor (and --terminal).
+fn apps(terminal: Option<&str>) -> Vec<panel::App> {
+    let mut apps = Vec::new();
+    if let Some(t) = terminal { apps.push(panel::App { label: "Terminal".into(), argv: t.split_whitespace().map(String::from).collect() }); }
+    let me = std::env::current_exe().ok();
+    let dir = me.as_ref().and_then(|p| p.parent());
+    let mut found: Vec<(String, String)> = dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
+        .filter_map(|e| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = e.path();
+            let m = e.metadata().ok()?;
+            let name = p.file_name()?.to_str()?.to_string();
+            let skip = !m.is_file() || m.permissions().mode() & 0o111 == 0 || Some(&p) == me.as_ref() || name.contains('.') || name.starts_with("compositor");
+            (!skip).then(|| (name, p.to_string_lossy().into_owned()))
+        }).collect();
+    found.sort();
+    for (name, path) in found {
+        if terminal.is_some_and(|t| t.split_whitespace().next() == Some(path.as_str())) { continue; }
+        let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), n => n.to_string() };
+        apps.push(panel::App { label, argv: vec![path] });
+    }
+    apps
+}
+
 fn spawn(argv: &[String]) {
     if argv.is_empty() { return; }
     match std::process::Command::new(&argv[0]).args(&argv[1..]).spawn() {
@@ -95,6 +121,7 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
         let t = std::env::current_exe().ok()?.with_file_name("term");
         t.is_file().then(|| t.to_string_lossy().into_owned())
     });
+    comp.panel.apps = apps(terminal.as_deref());
     for e in &o.exec { spawn(&e.split_whitespace().map(String::from).collect::<Vec<_>>()); }
     let mut inputs = Vec::new();
     let mut actions = Vec::new();
@@ -109,7 +136,7 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
         let bfds = be.fds();
         let mut pfds: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd()).chain(clients.iter().map(|c| c.1)).chain(bfds.iter().copied())
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-        let timeout = [be.timeout(), script_wait].into_iter().flatten().min();
+        let timeout = [be.timeout(), script_wait, Some(comp.next_tick())].into_iter().flatten().min();
         let ms = timeout.map_or(-1, |d| d.as_millis().min(60_000) as i32);
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, ms) };
         if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
@@ -144,8 +171,10 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
             }
             if s.done() && script_wait.is_none() { script = None; }
         }
+        comp.tick();
         comp.reap_dead();
         if comp.quit { break; }
+        for argv in std::mem::take(&mut comp.launch) { spawn(&argv); }
         if std::mem::take(&mut comp.new_terminal) {
             match &terminal {
                 Some(t) => spawn(&t.split_whitespace().map(String::from).collect::<Vec<_>>()),
