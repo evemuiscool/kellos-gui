@@ -4,6 +4,8 @@
 # mouse, and save screenshots.
 #
 #   tools/qemu-rustos.sh [RUST_OS_DIR]     (default ../rust-os)
+#   GUI_APP=term tools/qemu-rustos.sh       the terminal instead: commands in bash, a
+#                                           resize by the window's corner
 #
 # Output: target/qemu/shot*.png and target/qemu/serial.log. The binaries go to /disk/gui
 # on a copy of rust-os's disk.img (target/qemu/disk.img); rust-os's own is not touched.
@@ -37,7 +39,10 @@ typeline() {
             [a-z0-9]) k=$c ;;
             [A-Z]) k="shift-${c,,}" ;;
             ' ') k=spc ;; '/') k=slash ;; '-') k=minus ;; '.') k=dot ;; '_') k=shift-minus ;;
-            '&') k=shift-7 ;; '>') k=shift-dot ;; '=') k=equal ;;
+            '&') k=shift-7 ;; '>') k=shift-dot ;; '=') k=equal ;; '|') k=shift-backslash ;;
+            ';') k=semicolon ;; ':') k=shift-semicolon ;; '$') k=shift-4 ;; "'") k=apostrophe ;;
+            '"') k=shift-apostrophe ;; '*') k=shift-8 ;; \\) k=backslash ;; '[') k=bracket_left ;;
+            ']') k=bracket_right ;; ',') k=comma ;; '(') k=shift-9 ;; ')') k=shift-0 ;;
             *) echo "typeline: no key for '$c'" >&2; exit 1 ;;
         esac
         m "sendkey $k"
@@ -48,6 +53,37 @@ shot() { m "screendump $out/$1.ppm"; sleep 0.5; convert "$out/$1.ppm" "$out/$1.p
 
 sleep "${BOOT_WAIT:-10}"
 shot shot0-console
+if [ "${GUI_APP:-demo}" = term ]; then
+    typeline "/disk/gui/compositor --exec /disk/gui/term 2>/tmp/gui.log"
+    sleep 6
+    typeline 'echo $TERM; tty; stty size; ls /disk/gui'
+    sleep 1
+    typeline "printf '\\033[1;32mgreen \\033[0;7minverse\\033[0m \\033[38;5;208morange\\033[0m\\n'"
+    sleep 2
+    shot shot1-term
+    # The window's bottom right corner (content 648x408 at 48,72) from the middle
+    # (640,400), then 200 right and 96 down.
+    m "mouse_move 59 83"; sleep 0.3
+    m "mouse_button 1"; sleep 0.2
+    for _ in 1 2 3 4; do m "mouse_move 50 24"; sleep 0.2; done
+    m "mouse_button 0"; sleep 1.5
+    typeline "clear; stty size; sleep 1 & jobs; seq 3 | cat"
+    sleep 3
+    shot shot2-resized
+    # ^C in a program reading the terminal: back to the prompt.
+    typeline "cat"
+    sleep 1
+    m "sendkey ctrl-c"; sleep 1
+    typeline "echo after ctrl-c"
+    sleep 2
+    shot shot3-ctrlc
+    m "sendkey ctrl-alt-backspace"
+    sleep 2
+    typeline "cat /tmp/gui.log"
+    sleep 2
+    shot shot4-after
+    exit 0
+fi
 typeline "/disk/gui/compositor --exec /disk/gui/demo 2>/tmp/gui.log"
 sleep 6
 shot shot1-desktop

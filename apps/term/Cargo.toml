@@ -1,0 +1,8 @@
+[package]
+name = "term"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+client.workspace = true

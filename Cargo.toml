@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["proto", "gfx", "client", "compositor", "apps/demo"]
+members = ["proto", "gfx", "client", "compositor", "apps/demo", "apps/term"]
 
 [workspace.package]
 edition = "2021"
