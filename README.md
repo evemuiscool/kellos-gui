@@ -13,6 +13,7 @@ compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
 apps/term/   terminal (kernel PTYs, xterm-ish VT)
 apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
+apps/files/  file manager: sortable list, rename/delete/new folder, copy/move, opens files in edit
 tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
              install-rustos.sh (put them on a rust-os disk image),
              qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)

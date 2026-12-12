@@ -8,9 +8,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu \
-    --target-dir target/rustos -p demo -p term -p edit
+    --target-dir target/rustos -p demo -p term -p edit -p files
 cargo build --release --target-dir target/rustos-dyn -p compositor
 mkdir -p target/rustos/bin
-cp target/rustos/x86_64-unknown-linux-gnu/release/{demo,term,edit} target/rustos/bin/
+cp target/rustos/x86_64-unknown-linux-gnu/release/{demo,term,edit,files} target/rustos/bin/
 cp target/rustos-dyn/release/compositor target/rustos/bin/
 ls -la target/rustos/bin
