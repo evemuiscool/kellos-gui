@@ -2,7 +2,8 @@
 //!
 //!   term [-e PROGRAM ARGS...]     (default: $SHELL, else /bin/bash, else /bin/sh)
 //!
-//! Shift+PgUp / Shift+PgDn and the wheel scroll back; typing goes back to the bottom.
+//! Shift+PgUp / Shift+PgDn and the wheel scroll back, as does the scrollbar on the right
+//! (drag its thumb, or click above or below it for a page); typing goes back to the bottom.
 //! Resizing the window resizes the terminal (the program gets SIGWINCH). The window
 //! closes when the program exits.
 mod pty;
@@ -17,13 +18,18 @@ const PAD: i32 = 4;
 const BG: Color = rgb(0x1E, 0x22, 0x2A);
 const FG: Color = rgb(0xD8, 0xDE, 0xE9);
 const CURSOR: Color = rgb(0xEB, 0xCB, 0x8B);
+/// The scrollbar: its width, track and thumb.
+const SB_W: i32 = 10;
+const SB_TRACK: Color = rgb(0x24, 0x29, 0x33);
+const SB_THUMB: Color = rgb(0x4C, 0x56, 0x6A);
+const SB_THUMB_ACTIVE: Color = rgb(0x6C, 0x78, 0x90);
 
 fn cell_size() -> (i32, i32) { let f = gfx::font(); (f.width, f.height) }
 
 /// Grid size for a window content size.
 fn grid_for(w: i32, h: i32) -> (usize, usize) {
     let (cw, ch) = cell_size();
-    (((w - 2 * PAD) / cw).max(2) as usize, ((h - 2 * PAD) / ch).max(1) as usize)
+    (((w - 2 * PAD - SB_W) / cw).max(2) as usize, ((h - 2 * PAD) / ch).max(1) as usize)
 }
 
 fn color(c: Col, default: Color, bold: bool) -> Color {
@@ -52,9 +58,37 @@ struct App {
     dirty: Vec<bool>,
     /// Where the cursor was drawn (to erase it).
     drawn_cursor: Option<(usize, usize)>,
+    /// What the scrollbar last showed: (scrollback lines, back, thumb grabbed, height).
+    drawn_sb: Option<(usize, usize, bool, i32)>,
+    /// Dragging the thumb: where in it the pointer grabbed it.
+    sb_drag: Option<i32>,
+    pointer: (i32, i32),
 }
 
 impl App {
+    /// Scrollback lines the view can go back through (none on the alternate screen).
+    fn sb_len(&self) -> usize { if self.term.alt_screen() { 0 } else { self.term.scrollback.len() } }
+
+    /// The scrollbar's thumb, if there is anything to scroll.
+    fn thumb(&self) -> Option<Rect> {
+        let n = self.sb_len();
+        if n == 0 { return None; }
+        let h = self.win.height();
+        let rows = self.term.rows;
+        let th = ((h as i64 * rows as i64 / (n + rows) as i64) as i32).clamp(24.min(h), h);
+        let y = ((h - th) as i64 * (n - self.back.min(n)) as i64 / n as i64) as i32;
+        Some(Rect::new(self.win.width() - SB_W + 2, y, SB_W - 4, th))
+    }
+
+    /// Scroll so the thumb's top is at `y`.
+    fn drag_thumb(&mut self, y: i32) {
+        let (Some(t), n) = (self.thumb(), self.sb_len()) else { return };
+        let room = (self.win.height() - t.h).max(1);
+        let pos = y.clamp(0, room);
+        let back = n as i64 - (pos as i64 * n as i64 + room as i64 / 2) / room as i64;
+        self.scroll_view(back as isize - self.back as isize);
+    }
+
     fn draw(&mut self) -> Option<Rect> {
         let (cw, chh) = cell_size();
         let td = self.term.take_dirty();
@@ -89,6 +123,16 @@ impl App {
             damage = Some(damage.map_or(r, |d| d.union(&r)));
         }
         self.drawn_cursor = cur;
+        let sb = (self.sb_len(), self.back, self.sb_drag.is_some(), h);
+        if all || self.drawn_sb != Some(sb) {
+            let thumb = self.thumb();
+            let mut c = self.win.canvas();
+            let r = Rect::new(w - SB_W, 0, SB_W, h);
+            c.fill(r, SB_TRACK);
+            if let Some(t) = thumb { c.fill(t, if sb.2 { SB_THUMB_ACTIVE } else { SB_THUMB }); }
+            self.drawn_sb = Some(sb);
+            damage = Some(damage.map_or(r, |d| d.union(&r)));
+        }
         damage
     }
 
@@ -229,7 +273,7 @@ fn main() -> std::io::Result<()> {
     let mut conn = Connection::connect("term")?;
     let (cw, ch) = cell_size();
     let (cols, rows) = (80, 25);
-    let (w, h) = (cols * cw + 2 * PAD, rows * ch + 2 * PAD);
+    let (w, h) = (cols * cw + 2 * PAD + SB_W, rows * ch + 2 * PAD);
     let title = argv[0].rsplit('/').next().unwrap_or("term").to_string();
     let win = conn.create_window(&title, w as u32, h as u32)?;
     let pty = match pty::Pty::spawn(&argv, cols as u16, rows as u16) {
@@ -237,7 +281,7 @@ fn main() -> std::io::Result<()> {
         Err(e) => { eprintln!("term: can't start {}: {}", argv[0], e); return Err(e); }
     };
     let mut app = App { win, term: Term::new(cols as usize, rows as usize), pty, back: 0, focused: false,
-        dirty: vec![true; rows as usize], drawn_cursor: None };
+        dirty: vec![true; rows as usize], drawn_cursor: None, drawn_sb: None, sb_drag: None, pointer: (0, 0) };
     let mut buf = vec![0u8; 64 * 1024];
     let mut alive = true;
     loop {
@@ -288,6 +332,7 @@ fn main() -> std::io::Result<()> {
                     app.back = app.back.min(app.term.scrollback.len());
                     app.dirty = vec![true; r];
                     app.drawn_cursor = None;
+                    app.drawn_sb = None;
                     let _ = app.pty.resize(c as u16, r as u16);
                     continue;
                 }
@@ -303,6 +348,22 @@ fn main() -> std::io::Result<()> {
                         app.drawn_cursor = None;
                     }
                     Event::Key { code, value, mods, ref text, .. } if value != 0 => app.key(code, mods, text)?,
+                    Event::PointerMotion { x, y, .. } => {
+                        app.pointer = (x, y);
+                        if let Some(off) = app.sb_drag { app.drag_thumb(y - off); }
+                    }
+                    Event::PointerButton { button: proto::BTN_LEFT, pressed: false, .. } => {
+                        if app.sb_drag.take().is_some() { app.drawn_sb = None; }
+                    }
+                    Event::PointerButton { button: proto::BTN_LEFT, pressed: true, .. } if app.pointer.0 >= app.win.width() - SB_W => {
+                        let y = app.pointer.1;
+                        if let Some(t) = app.thumb() {
+                            let page = app.term.rows as isize - 1;
+                            if y < t.y { app.scroll_view(page); }
+                            else if y >= t.bottom() { app.scroll_view(-page); }
+                            else { app.sb_drag = Some(y - t.y); app.drawn_sb = None; }
+                        }
+                    }
                     Event::Scroll { delta, .. } => {
                         if app.term.alt_screen() {
                             // Full-screen programs get arrow keys (xterm's alternateScroll).

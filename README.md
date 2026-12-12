@@ -11,7 +11,7 @@ client/      what apps use: Connection, Window, events, clipboard; ui.rs: button
              text fields, LineEdit (cursor, selection)
 compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
-apps/term/   terminal (kernel PTYs, xterm-ish VT)
+apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+PgUp/scrollbar)
 apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
 apps/files/  file manager: sortable list, rename/delete/new folder, copy/move, opens files in edit
 tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
