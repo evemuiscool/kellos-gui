@@ -55,7 +55,7 @@ CMDS
 fi
 e2fsck=$(command -v e2fsck || echo /sbin/e2fsck)
 "$e2fsck" -fn "$img" >/dev/null 2>&1 || { echo "install-rustos: $img fails fsck" >&2; exit 1; }
-echo "install-rustos: /gui/compositor, /gui/demo, /gui/term on $img"
+echo "install-rustos: /gui/compositor, /gui/demo, /gui/term, /gui/edit, /gui/files on $img"
 [ $autostart = 1 ] && echo "install-rustos: boots into the GUI (/etc/profile.d/gui.sh)"
 on_image lib/x86_64-linux-gnu/libvulkan.so.1 && on_image usr/share/vulkan/icd.d/nvidia_icd.json ||
     echo "install-rustos: no Vulkan on $img (rust-os tools/install-vulkan.sh): the compositor will use /dev/fb0"
