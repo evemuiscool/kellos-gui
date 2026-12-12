@@ -1,0 +1,19 @@
+# Firefox through wlbridge (host only: needs firefox-esr). Clicks the hamburger menu (a
+# popup), dismisses it, types into the URL bar.
+spawn target/debug/wlbridge --exec tools/wl-firefox.sh
+wait_windows 1
+sleep 8000
+screenshot target/ff1.ppm
+move 1228 89
+click
+sleep 1200
+screenshot target/ff2.ppm
+move 600 600
+click
+sleep 500
+move 500 89
+click
+type hello wayland
+sleep 800
+screenshot target/ff3.ppm
+quit

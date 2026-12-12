@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put the GUI on a rust-os disk image: /gui/compositor, /gui/demo, /gui/term, /gui/edit, /gui/files (on rust-os:
+# Put the GUI on a rust-os disk image: /gui/compositor, /gui/demo, /gui/term, /gui/edit, /gui/files, /gui/wlbridge (on rust-os:
 # /disk/gui/...). Builds them first (tools/build-rustos.sh). The compositor is
 # dynamically linked, so the image also needs glibc: if it has none, rust-os's
 # tools/install-glibc.sh puts it there. For the Vulkan backend the image needs rust-os's
@@ -32,7 +32,7 @@ if [ $need_glibc = 1 ]; then
     echo "install-rustos: installed glibc on $img"
 fi
 "$debugfs" -R "stat /gui" "$img" 2>/dev/null | grep -q "Type: directory" || "$debugfs" -w -R "mkdir /gui" "$img" >/dev/null 2>&1
-for p in compositor demo term edit files; do
+for p in compositor demo term edit files wlbridge; do
     "$debugfs" -w -R "rm /gui/$p" "$img" >/dev/null 2>&1 || true
     "$debugfs" -w -f - "$img" >/dev/null 2>&1 <<CMDS
 write target/rustos/bin/$p /gui/$p
@@ -55,7 +55,7 @@ CMDS
 fi
 e2fsck=$(command -v e2fsck || echo /sbin/e2fsck)
 "$e2fsck" -fn "$img" >/dev/null 2>&1 || { echo "install-rustos: $img fails fsck" >&2; exit 1; }
-echo "install-rustos: /gui/compositor, /gui/demo, /gui/term, /gui/edit, /gui/files on $img"
+echo "install-rustos: /gui/compositor, /gui/demo, /gui/term, /gui/edit, /gui/files, /gui/wlbridge on $img"
 [ $autostart = 1 ] && echo "install-rustos: boots into the GUI (/etc/profile.d/gui.sh)"
 on_image lib/x86_64-linux-gnu/libvulkan.so.1 && on_image usr/share/vulkan/icd.d/nvidia_icd.json ||
     echo "install-rustos: no Vulkan on $img (rust-os tools/install-vulkan.sh): the compositor will use /dev/fb0"

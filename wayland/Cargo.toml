@@ -1,0 +1,9 @@
+[package]
+name = "wlbridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+proto.workspace = true
+gfx.workspace = true

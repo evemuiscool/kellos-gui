@@ -14,6 +14,7 @@ apps/demo/   the first app
 apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+PgUp/scrollbar)
 apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
 apps/files/  file manager: sortable list, rename/delete/new folder, copy/move, opens files in edit
+wayland/     wlbridge: a Wayland server whose toplevels become native windows (GTK apps, Firefox)
 tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
              install-rustos.sh (put them on a rust-os disk image),
              qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)
@@ -56,6 +57,19 @@ On rust-os by hand: `tools/install-rustos.sh ../rust-os/disk.img` builds the bin
 and puts them (and glibc, if missing) on the disk. For the Vulkan backend run rust-os's
 `tools/install-vulkan.sh` on it too. Then run `/disk/gui/compositor --exec /disk/gui/demo`.
 
+Wayland apps run under `wlbridge`, which listens on `$XDG_RUNTIME_DIR/wayland-gui-0`
+and starts its `--exec` program with `WAYLAND_DISPLAY` set:
+
+```sh
+cargo run -p compositor -- --backend headless --size 1280x800 --script tests/firefox.script
+wlbridge --exec evince                 # on the compositor's desktop
+wlbridge --exec tools/wl-firefox.sh    # Firefox with a throwaway profile
+```
+
+Each xdg_toplevel is a native window; its subsurfaces and popups (menus, dropdowns,
+tooltips) are drawn into it, so popups stay inside their window. Text clipboard goes
+both ways through the compositor's. `WLBRIDGE_DEBUG=1` logs every request and event.
+
 Ctrl+Alt+Backspace quits the compositor. Alt+Tab cycles windows, Alt+F4 closes one.
 Drag a window by its title bar (or Alt+drag anywhere in it); the X closes it. Resize by
 dragging an edge or corner, or Alt+right drag.
@@ -71,6 +85,9 @@ dragging an edge or corner, or Alt+right drag.
   compositing ✅
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
 - Clipboard (text, any size, via memfd) ✅
+- Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
+  data device): GTK 3/4 apps and Firefox on the host ✅, on rust-os ❌
+- Popups outside their window, client-side decorations without the native frame ❌
 - A fuller toolkit ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).

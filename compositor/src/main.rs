@@ -75,7 +75,7 @@ fn apps(terminal: Option<&str>) -> Vec<panel::App> {
             let p = e.path();
             let m = e.metadata().ok()?;
             let name = p.file_name()?.to_str()?.to_string();
-            let skip = !m.is_file() || m.permissions().mode() & 0o111 == 0 || Some(&p) == me.as_ref() || name.contains('.') || name.starts_with("compositor");
+            let skip = !m.is_file() || m.permissions().mode() & 0o111 == 0 || Some(&p) == me.as_ref() || name.contains('.') || name.starts_with("compositor") || name == "wlbridge";
             (!skip).then(|| (name, p.to_string_lossy().into_owned()))
         }).collect();
     found.sort();
