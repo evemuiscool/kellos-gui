@@ -7,9 +7,12 @@ small protocol. Runs on rust-os and on Linux.
 ```
 proto/       wire protocol: one SOCK_SEQPACKET message per request/event, pixels in memfds (SCM_RIGHTS)
 gfx/         rectangles, a canvas, the Terminus 8x16 font
-client/      what apps use: Connection, Window, events; ui.rs: buttons, labels, text fields
+client/      what apps use: Connection, Window, events, clipboard; ui.rs: buttons, labels,
+             text fields, LineEdit (cursor, selection)
 compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
+apps/term/   terminal (kernel PTYs, xterm-ish VT)
+apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
 tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
              install-rustos.sh (put them on a rust-os disk image),
              qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)
@@ -66,6 +69,7 @@ dragging an edge or corner, or Alt+right drag.
 - Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti with GPU
   compositing ✅
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
+- Clipboard (text, any size, via memfd) ✅
 - A fuller toolkit ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).

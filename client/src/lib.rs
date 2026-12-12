@@ -31,6 +31,7 @@ pub struct Connection {
     pub screen_width: u32,
     pub screen_height: u32,
     next_id: u32,
+    next_serial: u32,
 }
 
 impl Connection {
@@ -38,7 +39,7 @@ impl Connection {
     pub fn connect(name: &str) -> io::Result<Connection> {
         let sock = Socket::connect(&proto::socket_path())?;
         sock.send_request(&Request::Hello { version: proto::VERSION, name: name.into() }, &[])?;
-        let mut c = Connection { sock, queue: VecDeque::new(), screen_width: 0, screen_height: 0, next_id: 1 };
+        let mut c = Connection { sock, queue: VecDeque::new(), screen_width: 0, screen_height: 0, next_id: 1, next_serial: 1 };
         match c.read()? {
             Event::Welcome { screen_width, screen_height, .. } => {
                 c.screen_width = screen_width;
@@ -54,11 +55,37 @@ impl Connection {
 
     fn send(&self, r: &Request, fds: &[RawFd]) -> io::Result<()> { self.sock.send_request(r, fds) }
 
-    fn read(&mut self) -> io::Result<Event> {
+    fn read(&mut self) -> io::Result<Event> { self.read_fds().map(|(e, _)| e) }
+
+    fn read_fds(&mut self) -> io::Result<(Event, Vec<OwnedFd>)> {
         let mut buf = [0u8; proto::MAX_MSG];
-        let (n, _) = self.sock.recv(&mut buf)?;
+        let (n, fds) = self.sock.recv(&mut buf)?;
         if n == 0 { return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "compositor went away")); }
-        Event::decode(&buf[..n])
+        Ok((Event::decode(&buf[..n])?, fds))
+    }
+
+    /// Put `text` on the clipboard.
+    pub fn set_clipboard(&self, text: &str) -> io::Result<()> {
+        let fd = proto::memfd_with(c"gui-clipboard", text.as_bytes())?;
+        self.send(&Request::SetClipboard { len: text.len() as u32 }, &[fd.as_raw_fd()])
+    }
+
+    /// The clipboard text (waits for the answer; other events are kept for later).
+    pub fn get_clipboard(&mut self) -> io::Result<String> {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.send(&Request::GetClipboard { serial }, &[])?;
+        loop {
+            match self.read_fds()? {
+                (Event::Clipboard { serial: s, len }, fds) if s == serial => {
+                    if len == 0 { return Ok(String::new()); }
+                    let fd = fds.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "clipboard without its fd"))?;
+                    return String::from_utf8(proto::read_memfd(fd, len)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "clipboard not UTF-8"));
+                }
+                (Event::Clipboard { .. }, _) => {} // an older answer nobody waits for
+                (e, _) => self.queue.push_back(e),
+            }
+        }
     }
 
     /// The next event, waiting for it.
@@ -178,7 +205,7 @@ impl Window {
 pub fn event_window(e: &Event) -> Option<u32> {
     use Event::*;
     match e {
-        Welcome { .. } => None,
+        Welcome { .. } | Clipboard { .. } => None,
         Configure { id, .. } | FrameDone { id } | PointerMotion { id, .. } | PointerButton { id, .. } | PointerLeave { id }
         | Scroll { id, .. } | Key { id, .. } | Focus { id, .. } | CloseRequest { id } => Some(*id),
     }

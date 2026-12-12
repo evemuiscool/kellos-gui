@@ -14,6 +14,11 @@
 //! Input goes to windows: pointer coordinates are relative to the window's content,
 //! buttons are Linux evdev codes (BTN_LEFT ...), keys are evdev key codes plus the text
 //! they type on a US layout (so clients need no keymap) and the modifiers held.
+//!
+//! Clipboard: the compositor keeps one text clipboard. `SetClipboard` hands it the text
+//! in a memfd (`len` bytes of UTF-8); `GetClipboard` is answered by `Clipboard` with
+//! the same serial and a memfd of its own (no fd when the clipboard is empty), so text
+//! of any size fits in one message.
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
@@ -40,6 +45,47 @@ pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
 
+/// Evdev key codes clients commonly test for (`Event::Key::code`).
+pub mod keys {
+    pub const ESC: u32 = 1;
+    pub const BACKSPACE: u32 = 14;
+    pub const TAB: u32 = 15;
+    pub const Q: u32 = 16;
+    pub const W: u32 = 17;
+    pub const Y: u32 = 21;
+    pub const O: u32 = 24;
+    pub const ENTER: u32 = 28;
+    pub const A: u32 = 30;
+    pub const S: u32 = 31;
+    pub const D: u32 = 32;
+    pub const F: u32 = 33;
+    pub const G: u32 = 34;
+    pub const H: u32 = 35;
+    pub const L: u32 = 38;
+    pub const Z: u32 = 44;
+    pub const X: u32 = 45;
+    pub const C: u32 = 46;
+    pub const V: u32 = 47;
+    pub const N: u32 = 49;
+    pub const F2: u32 = 60;
+    pub const F3: u32 = 61;
+    pub const F5: u32 = 63;
+    pub const KPENTER: u32 = 96;
+    pub const HOME: u32 = 102;
+    pub const UP: u32 = 103;
+    pub const PAGEUP: u32 = 104;
+    pub const LEFT: u32 = 105;
+    pub const RIGHT: u32 = 106;
+    pub const END: u32 = 107;
+    pub const DOWN: u32 = 108;
+    pub const PAGEDOWN: u32 = 109;
+    pub const INSERT: u32 = 110;
+    pub const DELETE: u32 = 111;
+}
+
+/// Largest clipboard text the compositor keeps (bytes).
+pub const MAX_CLIPBOARD: u32 = 16 << 20;
+
 /// Client -> compositor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
@@ -51,6 +97,10 @@ pub enum Request {
     /// The rectangle (content coordinates) that changed.
     Commit { id: u32, x: i32, y: i32, w: i32, h: i32 },
     Destroy { id: u32 },
+    /// With one fd: a memfd holding `len` bytes of UTF-8, the new clipboard text.
+    SetClipboard { len: u32 },
+    /// Ask for the clipboard text: answered by `Event::Clipboard` with this serial.
+    GetClipboard { serial: u32 },
 }
 
 /// Compositor -> client.
@@ -71,6 +121,9 @@ pub enum Event {
     Focus { id: u32, focused: bool },
     /// The user asked to close it (close button, Alt+F4).
     CloseRequest { id: u32 },
+    /// Answer to `GetClipboard`: `len` bytes of UTF-8 in the fd that comes with it
+    /// (no fd when `len` is 0).
+    Clipboard { serial: u32, len: u32 },
 }
 
 mod op {
@@ -80,6 +133,8 @@ mod op {
     pub const ATTACH: u16 = 4;
     pub const COMMIT: u16 = 5;
     pub const DESTROY: u16 = 6;
+    pub const SET_CLIPBOARD: u16 = 7;
+    pub const GET_CLIPBOARD: u16 = 8;
     pub const WELCOME: u16 = 101;
     pub const CONFIGURE: u16 = 102;
     pub const FRAME_DONE: u16 = 103;
@@ -88,6 +143,7 @@ mod op {
     pub const POINTER_LEAVE: u16 = 106;
     pub const SCROLL: u16 = 107;
     pub const KEY: u16 = 108;
+    pub const CLIPBOARD: u16 = 112;
     pub const FOCUS: u16 = 109;
     pub const CLOSE_REQUEST: u16 = 110;
 }
@@ -134,6 +190,8 @@ impl Request {
             Attach { id, width, height, stride } => W::new(op::ATTACH).u32(*id).u32(*width).u32(*height).u32(*stride),
             Commit { id, x, y, w, h } => W::new(op::COMMIT).u32(*id).i32(*x).i32(*y).i32(*w).i32(*h),
             Destroy { id } => W::new(op::DESTROY).u32(*id),
+            SetClipboard { len } => W::new(op::SET_CLIPBOARD).u32(*len),
+            GetClipboard { serial } => W::new(op::GET_CLIPBOARD).u32(*serial),
         }.0
     }
 
@@ -146,6 +204,8 @@ impl Request {
             op::ATTACH => Request::Attach { id: r.u32()?, width: r.u32()?, height: r.u32()?, stride: r.u32()? },
             op::COMMIT => Request::Commit { id: r.u32()?, x: r.i32()?, y: r.i32()?, w: r.i32()?, h: r.i32()? },
             op::DESTROY => Request::Destroy { id: r.u32()? },
+            op::SET_CLIPBOARD => Request::SetClipboard { len: r.u32()? },
+            op::GET_CLIPBOARD => Request::GetClipboard { serial: r.u32()? },
             o => return Err(bad(&format!("unknown request {}", o))),
         })
     }
@@ -165,6 +225,7 @@ impl Event {
             Key { id, code, value, mods, text } => W::new(op::KEY).u32(*id).u32(*code).u32(*value).u32(*mods).str(text),
             Focus { id, focused } => W::new(op::FOCUS).u32(*id).u32(*focused as u32),
             CloseRequest { id } => W::new(op::CLOSE_REQUEST).u32(*id),
+            Clipboard { serial, len } => W::new(op::CLIPBOARD).u32(*serial).u32(*len),
         }.0
     }
 
@@ -181,6 +242,7 @@ impl Event {
             op::KEY => Event::Key { id: r.u32()?, code: r.u32()?, value: r.u32()?, mods: r.u32()?, text: r.str()? },
             op::FOCUS => Event::Focus { id: r.u32()?, focused: r.u32()? != 0 },
             op::CLOSE_REQUEST => Event::CloseRequest { id: r.u32()? },
+            op::CLIPBOARD => Event::Clipboard { serial: r.u32()?, len: r.u32()? },
             o => return Err(bad(&format!("unknown event {}", o))),
         })
     }
@@ -294,6 +356,33 @@ impl Socket {
 
     pub fn send_request(&self, r: &Request, fds: &[RawFd]) -> io::Result<()> { self.send(&r.encode(), fds) }
     pub fn send_event(&self, e: &Event) -> io::Result<()> { self.send(&e.encode(), &[]) }
+    pub fn send_event_fds(&self, e: &Event, fds: &[RawFd]) -> io::Result<()> { self.send(&e.encode(), fds) }
+}
+
+/// A sealed-size memfd holding `data` (for clipboard text), rewound to the start.
+pub fn memfd_with(name: &std::ffi::CStr, data: &[u8]) -> io::Result<OwnedFd> {
+    use std::io::{Seek, Write};
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    f.write_all(data)?;
+    f.seek(io::SeekFrom::Start(0))?;
+    Ok(f.into())
+}
+
+/// Read `len` bytes from the start of a memfd (pread: its offset is shared with the
+/// sender, so don't rely on it). At most `MAX_CLIPBOARD`.
+pub fn read_memfd(fd: &OwnedFd, len: u32) -> io::Result<Vec<u8>> {
+    if len > MAX_CLIPBOARD { return Err(bad("clipboard text too large")); }
+    let mut v = vec![0u8; len as usize];
+    let mut got = 0;
+    while got < v.len() {
+        let n = unsafe { libc::pread(fd.as_raw_fd(), v[got..].as_mut_ptr() as *mut _, v.len() - got, got as libc::off_t) };
+        if n < 0 { return Err(io::Error::last_os_error()); }
+        if n == 0 { return Err(bad("clipboard memfd shorter than its length")); }
+        got += n as usize;
+    }
+    Ok(v)
 }
 
 impl AsRawFd for Socket {
@@ -326,6 +415,8 @@ mod tests {
             Request::Attach { id: 7, width: 320, height: 200, stride: 1280 },
             Request::Commit { id: 7, x: -1, y: 2, w: 30, h: 40 },
             Request::Destroy { id: 7 },
+            Request::SetClipboard { len: 12 },
+            Request::GetClipboard { serial: 3 },
         ];
         for r in reqs { assert_eq!(Request::decode(&r.encode()).unwrap(), r); }
         let evs = [
@@ -334,6 +425,7 @@ mod tests {
             Event::PointerButton { id: 1, button: BTN_LEFT, pressed: true },
             Event::Key { id: 1, code: 30, value: 1, mods: MOD_SHIFT, text: "A".into() },
             Event::Scroll { id: 1, delta: -2 },
+            Event::Clipboard { serial: 3, len: 99 },
         ];
         for e in evs { assert_eq!(Event::decode(&e.encode()).unwrap(), e); }
         assert!(Request::decode(&[1]).is_err());

@@ -1,0 +1,8 @@
+[package]
+name = "edit"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+client.workspace = true
+libc.workspace = true

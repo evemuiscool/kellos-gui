@@ -81,7 +81,7 @@ fn apps(terminal: Option<&str>) -> Vec<panel::App> {
     found.sort();
     for (name, path) in found {
         if terminal.is_some_and(|t| t.split_whitespace().next() == Some(path.as_str())) { continue; }
-        let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), n => n.to_string() };
+        let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), "edit" => "Text Editor".to_string(), n => n.to_string() };
         apps.push(panel::App { label, argv: vec![path] });
     }
     apps

@@ -301,6 +301,8 @@ pub struct Comp {
     close_hover: Option<(usize, u32)>,
     mods: Mods,
     placed: i32,
+    /// The clipboard text (`SetClipboard`/`GetClipboard`).
+    clipboard: Vec<u8>,
     pub quit: bool,
     /// Ctrl+Alt+T was pressed: main starts a terminal and clears this.
     pub new_terminal: bool,
@@ -362,7 +364,7 @@ impl Comp {
             width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
             shape: CursorShape::Arrow, statics_dirty: true, next_layer: FIRST_WINDOW_LAYER,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
-            close_hover: None, mods: Mods::default(), placed: 0, quit: false, new_terminal: false,
+            close_hover: None, mods: Mods::default(), placed: 0, clipboard: Vec::new(), quit: false, new_terminal: false,
             panel: Panel::new(width, height, PANEL_LAYER, MENU_LAYER), launch: Vec::new(),
         };
         c.refresh_panel();
@@ -525,6 +527,20 @@ impl Comp {
             Request::Destroy { id } => {
                 self.win((client, id)).ok_or_else(|| inval("no such window"))?;
                 self.remove_window((client, id));
+            }
+            Request::SetClipboard { len } => {
+                if fds.len() != 1 { return Err(inval("SetClipboard needs exactly one fd")); }
+                let text = proto::read_memfd(&fds[0], len)?;
+                std::str::from_utf8(&text).map_err(|_| inval("clipboard text is not UTF-8"))?;
+                self.clipboard = text;
+            }
+            Request::GetClipboard { serial } => {
+                let e = Event::Clipboard { serial, len: self.clipboard.len() as u32 };
+                let fd = if self.clipboard.is_empty() { None } else { Some(proto::memfd_with(c"gui-clipboard", &self.clipboard)?) };
+                if let Some(c) = self.clients.get_mut(client).and_then(|c| c.as_mut()) {
+                    let fds: Vec<i32> = fd.iter().map(|f| f.as_raw_fd()).collect();
+                    if !c.dead && c.sock.send_event_fds(&e, &fds).is_err() { c.dead = true; }
+                }
             }
         }
         Ok(())
@@ -1121,6 +1137,27 @@ mod tests {
     }
 
     fn top_shown(c: &Comp) -> Option<u32> { c.windows.iter().rev().find(|w| w.shown()).map(|w| w.id) }
+
+    #[test]
+    fn clipboard_round_trip() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        f.events(); // Welcome
+        f.req(&mut c, Request::GetClipboard { serial: 1 }, &[]);
+        assert_eq!(f.events(), vec![Event::Clipboard { serial: 1, len: 0 }]);
+        let text = "héllo\nworld";
+        let fd = proto::memfd_with(c"t", text.as_bytes()).unwrap();
+        f.req(&mut c, Request::SetClipboard { len: text.len() as u32 }, &[fd.as_raw_fd()]);
+        f.req(&mut c, Request::GetClipboard { serial: 2 }, &[]);
+        let mut buf = [0u8; proto::MAX_MSG];
+        let (n, fds) = f.sock.recv(&mut buf).unwrap();
+        assert_eq!(Event::decode(&buf[..n]).unwrap(), Event::Clipboard { serial: 2, len: text.len() as u32 });
+        assert_eq!(proto::read_memfd(&fds[0], text.len() as u32).unwrap(), text.as_bytes());
+        // Not UTF-8: the client is disconnected, the clipboard kept.
+        let bad = proto::memfd_with(c"t", &[0xff, 0xfe]).unwrap();
+        assert!(c.request(f.key, Request::SetClipboard { len: 2 }, vec![bad]).is_err());
+        assert_eq!(c.clipboard, text.as_bytes());
+    }
 
     #[test]
     fn taskbar_buttons_focus_minimise_and_restore() {
