@@ -882,7 +882,14 @@ impl Comp {
         match item {
             Item::Launcher => self.toggle_menu(),
             Item::Entry(n) => {
-                if let Some(app) = self.panel.apps.get(n) { self.launch.push(app.argv.clone()); }
+                let Some(app) = self.panel.apps.get(n) else { return };
+                if app.confirm.is_some() && self.panel.armed != Some(n) {
+                    // First click on Shut Down / Restart: ask for a second one.
+                    self.panel.armed = Some(n);
+                    if let Some(r) = self.panel.draw_menu() { self.damage(r); }
+                    return;
+                }
+                self.launch.push(app.argv.clone());
                 self.close_menu();
             }
             Item::Task(key) => {
@@ -1399,8 +1406,8 @@ mod tests {
     fn launcher_menu() {
         let mut c = Comp::new(800, 600);
         c.panel.apps = vec![
-            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()] },
-            crate::panel::App { label: "Demo".into(), argv: vec!["/gui/demo".into()] },
+            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()], ..Default::default() },
+            crate::panel::App { label: "Demo".into(), argv: vec!["/gui/demo".into()], ..Default::default() },
         ];
         let launcher = c.panel.launcher();
         click(&mut c, launcher);
@@ -1422,6 +1429,35 @@ mod tests {
         c.input(Input::Key { code: keymap::KEY_ESC, value: 1 });
         c.input(Input::Key { code: keymap::KEY_ESC, value: 0 });
         assert!(!c.panel.menu_open());
+        assert_eq!(c.launch.len(), 1);
+    }
+
+    #[test]
+    fn shut_down_needs_a_second_click() {
+        let mut c = Comp::new(800, 600);
+        c.panel.apps = vec![
+            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()], ..Default::default() },
+            crate::panel::App { label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
+                confirm: Some("Click again to shut down".into()), sep: true },
+        ];
+        let launcher = c.panel.launcher();
+        click(&mut c, launcher);
+        let e = c.panel.entry(1).unwrap();
+        click(&mut c, e);
+        // Asked, not run; the menu stays open.
+        assert!(c.launch.is_empty() && c.panel.menu_open());
+        assert_eq!(c.panel.armed, Some(1));
+        click(&mut c, e);
+        assert_eq!(c.launch, vec![vec!["/bin/poweroff".to_string()]]);
+        assert!(!c.panel.menu_open());
+        // Closing the menu forgets the first click.
+        click(&mut c, launcher);
+        click(&mut c, e);
+        c.input(Input::Key { code: keymap::KEY_ESC, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_ESC, value: 0 });
+        click(&mut c, launcher);
+        assert_eq!(c.panel.armed, None);
+        click(&mut c, e);
         assert_eq!(c.launch.len(), 1);
     }
 

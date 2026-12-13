@@ -88,6 +88,7 @@ Firefox works too).
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
 - Maximise and fullscreen (also xdg_toplevel set_maximized/set_fullscreen) ✅
 - Clipboard (text, any size, via memfd) ✅
+- Taskbar: launcher menu, Restart / Shut Down (on rust-os) ✅
 - Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
   data device): GTK 3/4 apps and Firefox on the host ✅, on rust-os ✅
 - Popups outside their window, client-side decorations without the native frame ❌

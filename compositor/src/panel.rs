@@ -1,5 +1,5 @@
-//! The taskbar: a bar along the bottom of the screen with the launcher (the rust-os nut
-//! and "Apps", which opens a menu of programs), a button per window, and a clock.
+//! The taskbar: a bar along the bottom of the screen with the launcher ("Apps", which
+//! opens a menu of programs), a button per window, and a clock.
 //!
 //! It is drawn here and stacked by `Comp` above the windows (and the menu above it),
 //! as layers like any window surface. `Comp` owns the policy (what a click on a window's
@@ -19,16 +19,24 @@ const TEXT: Color = rgb(0xEC, 0xEF, 0xF4);
 const TEXT_DIM: Color = rgb(0x9A, 0xA3, 0xB5);
 const MENU_BG: Color = rgb(0x2B, 0x31, 0x3C);
 const MENU_EDGE: Color = rgb(0x4C, 0x56, 0x6A);
+const WARN: Color = rgb(0xFF, 0xB8, 0x6C);
 
-const LAUNCHER: Rect = Rect::new(4, 4, 80, PANEL_H - 8);
+const LAUNCHER: Rect = Rect::new(4, 4, 56, PANEL_H - 8);
 const TASK_MAX_W: i32 = 220;
 const TASK_GAP: i32 = 4;
-const MENU_W: i32 = 200;
+const MENU_W: i32 = 240;
 const ENTRY_H: i32 = 28;
 
 /// A program the launcher menu offers.
-#[derive(Clone, Debug)]
-pub struct App { pub label: String, pub argv: Vec<String> }
+#[derive(Clone, Debug, Default)]
+pub struct App {
+    pub label: String,
+    pub argv: Vec<String>,
+    /// Ask first: the first click shows this instead of the label, the second runs it.
+    pub confirm: Option<String>,
+    /// A line above this entry (the power entries).
+    pub sep: bool,
+}
 
 /// A window as the taskbar shows it.
 pub struct Task { pub key: (usize, u32), pub title: String, pub focused: bool, pub minimized: bool }
@@ -64,6 +72,8 @@ pub struct Panel {
     clock_rect: Rect,
     clock: String,
     pub hover: Option<Item>,
+    /// The entry clicked once that wants a second click (`App::confirm`).
+    pub armed: Option<usize>,
 }
 
 impl Panel {
@@ -71,7 +81,7 @@ impl Panel {
         Panel {
             bar: Surface::new(bar_layer, Rect::new(0, screen_h - PANEL_H, screen_w, PANEL_H)),
             menu: None, menu_layer, apps: Vec::new(), buttons: Vec::new(), clock_rect: Rect::default(),
-            clock: clock_text(SystemTime::now()), hover: None,
+            clock: clock_text(SystemTime::now()), hover: None, armed: None,
         }
     }
 
@@ -133,14 +143,11 @@ impl Panel {
         c.fill(Rect::new(0, 0, w, h), BAR);
         c.fill(Rect::new(0, 0, w, 1), BAR_EDGE);
 
-        // Launcher: the nut and "Apps".
+        // Launcher: "Apps".
         let l = LAUNCHER;
         let lbg = if menu_open { BUTTON_FOCUSED } else if hover == Some(Item::Launcher) { BUTTON_HOVER } else { BAR };
         c.fill(l, lbg);
-        drop(c);
-        nut(&mut self.bar.px, w, l.x + 6, l.y + (l.h - 20) / 2, 20, lbg);
-        let mut c = self.bar.canvas();
-        c.text(l.x + 32, l.y + (l.h - 16) / 2, "Apps", TEXT);
+        c.text(l.x + (l.w - font.text_width("Apps")) / 2, l.y + (l.h - 16) / 2, "Apps", TEXT);
 
         for (t, (_, r)) in tasks.iter().zip(&buttons) {
             if r.w < 24 { break; }
@@ -172,12 +179,14 @@ impl Panel {
 
     /// Close the menu; returns the rect it covered.
     pub fn close_menu(&mut self) -> Option<Rect> {
+        self.armed = None;
         self.menu.take().map(|m| m.rect)
     }
 
     /// Repaint the open menu (after a hover change). Returns its rect.
     pub fn draw_menu(&mut self) -> Option<Rect> {
         let hover = self.hover;
+        let armed = self.armed;
         let apps = self.apps.clone();
         let m = self.menu.as_mut()?;
         let (w, h) = (m.rect.w, m.rect.h);
@@ -193,7 +202,11 @@ impl Panel {
                 c.fill(r, BUTTON_FOCUSED);
                 c.fill(Rect::new(r.x, r.y + 4, 2, r.h - 8), ACCENT);
             }
-            c.text(r.x + 12, r.y + (ENTRY_H - 16) / 2, &a.label, TEXT);
+            if a.sep { c.fill(Rect::new(r.x + 4, r.y, r.w - 8, 1), MENU_EDGE); }
+            match (&a.confirm, armed == Some(i)) {
+                (Some(q), true) => c.text(r.x + 12, r.y + (ENTRY_H - 16) / 2, q, WARN),
+                _ => c.text(r.x + 12, r.y + (ENTRY_H - 16) / 2, &a.label, TEXT),
+            };
         }
         m.dirty = vec![Rect::new(0, 0, w, h)];
         Some(m.rect)
@@ -244,39 +257,6 @@ fn ellipsize(s: &str, max: usize) -> String {
     if n <= max { return s.to_string(); }
     if max <= 3 { return s.chars().take(max).collect(); }
     s.chars().take(max - 3).chain("...".chars()).collect()
-}
-
-/// The rust-os nut (as in the boot logo): a copper hexagon with a round hole, `size`
-/// pixels square at (x, y) in a `stride`-wide buffer over background `bg`, antialiased.
-fn nut(px: &mut [u32], stride: i32, x: i32, y: i32, size: i32, bg: Color) {
-    let r = size as f32 / 2.0;
-    let (cx, cy) = (x as f32 + r, y as f32 + r);
-    let half_h = r * 0.866;
-    let hole = r * 0.47;
-    let inside = |fx: f32, fy: f32| {
-        let (ax, ay) = ((fx - cx).abs(), (fy - cy).abs());
-        ay <= half_h && 1.732 * ax + ay <= 1.732 * r && (fx - cx).powi(2) + (fy - cy).powi(2) > hole * hole
-    };
-    let ch = |c: Color, s: u32| (c >> s & 0xFF) as f32;
-    for py in y..y + size {
-        for pxl in x..x + size {
-            let mut cover = 0;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    if inside(pxl as f32 + (sx as f32 + 0.5) / 4.0, py as f32 + (sy as f32 + 0.5) / 4.0) { cover += 1; }
-                }
-            }
-            if cover == 0 { continue; }
-            // Copper, light at the top to dark at the bottom.
-            let t = (py - y) as f32 / size as f32;
-            let top = (0xF6 as f32, 0xB2 as f32, 0x6B as f32);
-            let bot = (0xA8 as f32, 0x43 as f32, 0x2A as f32);
-            let col = (top.0 + (bot.0 - top.0) * t, top.1 + (bot.1 - top.1) * t, top.2 + (bot.2 - top.2) * t);
-            let a = cover as f32 / 16.0;
-            let mix = |c: f32, s: u32| (c * a + ch(bg, s) * (1.0 - a)).round() as u32;
-            px[(py * stride + pxl) as usize] = mix(col.0, 16) << 16 | mix(col.1, 8) << 8 | mix(col.2, 0);
-        }
-    }
 }
 
 #[cfg(test)]

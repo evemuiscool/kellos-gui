@@ -66,7 +66,7 @@ fn parse() -> Opts {
 /// The launcher menu: the executables beside the compositor (and --terminal).
 fn apps(terminal: Option<&str>) -> Vec<panel::App> {
     let mut apps = Vec::new();
-    if let Some(t) = terminal { apps.push(panel::App { label: "Terminal".into(), argv: t.split_whitespace().map(String::from).collect() }); }
+    if let Some(t) = terminal { apps.push(panel::App { label: "Terminal".into(), argv: t.split_whitespace().map(String::from).collect(), ..Default::default() }); }
     let me = std::env::current_exe().ok();
     let dir = me.as_ref().and_then(|p| p.parent());
     let mut found: Vec<(String, String)> = dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
@@ -82,14 +82,25 @@ fn apps(terminal: Option<&str>) -> Vec<panel::App> {
     for (name, path) in found {
         if terminal.is_some_and(|t| t.split_whitespace().next() == Some(path.as_str())) { continue; }
         let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), "edit" => "Text Editor".to_string(), "files" => "Files".to_string(), n => n.to_string() };
-        apps.push(panel::App { label, argv: vec![path] });
+        apps.push(panel::App { label, argv: vec![path], ..Default::default() });
+    }
+    // On rust-os: shut down and restart, the orderly way (BusyBox poweroff/reboot ask
+    // init, which is the kernel: every program is asked to exit, disks are synced).
+    // Not on another OS (host tests), where they'd mean that machine.
+    if std::fs::read_to_string("/proc/version").is_ok_and(|v| v.starts_with("rust-os")) {
+        apps.push(panel::App { label: "Restart".into(), argv: vec!["/bin/reboot".into()],
+            confirm: Some("Click again to restart".into()), sep: true });
+        apps.push(panel::App { label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
+            confirm: Some("Click again to shut down".into()), sep: false });
     }
     apps
 }
 
 fn spawn(argv: &[String]) {
     if argv.is_empty() { return; }
-    match std::process::Command::new(&argv[0]).args(&argv[1..]).spawn() {
+    // Their output goes where ours does (/tmp/gui.log), not to our stdout: that is the
+    // console, which is slow (every byte goes out the serial port) and not on screen.
+    match std::process::Command::new(&argv[0]).args(&argv[1..]).stdout(std::io::stderr()).spawn() {
         Ok(c) => eprintln!("compositor: started {} (pid {})", argv[0], c.id()),
         Err(e) => eprintln!("compositor: can't start {}: {}", argv[0], e),
     }
