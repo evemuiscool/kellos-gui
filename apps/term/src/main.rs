@@ -259,7 +259,7 @@ fn shell() -> Vec<String> {
         if !v.is_empty() { return v; }
     }
     if let Ok(s) = std::env::var("SHELL") {
-        // rust-os sets SHELL=/bin/sh even when there is bash: prefer it.
+        // kellos sets SHELL=/bin/sh even when there is bash: prefer it.
         if s != "/bin/sh" && std::path::Path::new(&s).exists() { return vec![s]; }
     }
     for s in ["/bin/bash", "/bin/sh"] {

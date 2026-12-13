@@ -1,4 +1,4 @@
-//! The Linux way without a GPU driver: /dev/fb0 for the screen (rust-os's boot
+//! The Linux way without a GPU driver: /dev/fb0 for the screen (kellos's boot
 //! framebuffer, in QEMU and on bare metal, or Linux from a text console), evdev for
 //! input (evdev.rs). The console goes to graphics mode while we run (console.rs).
 use super::{console, evdev::Inputs, Backend};

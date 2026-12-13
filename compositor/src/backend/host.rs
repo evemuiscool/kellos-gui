@@ -61,7 +61,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() { return; }
         let attrs = Window::default_attributes()
-            .with_title("rust-os-gui compositor")
+            .with_title("kellos-gui compositor")
             .with_inner_size(winit::dpi::PhysicalSize::new(self.width, self.height))
             .with_resizable(false);
         let w = Rc::new(el.create_window(attrs).expect("create window"));

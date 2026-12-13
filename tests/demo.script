@@ -8,7 +8,7 @@ move 120 175
 click
 sleep 100
 # Type into it (focused).
-type Hello, rust-os!
+type Hello, kellos!
 sleep 100
 screenshot target/shot2.ppm
 # Drag Demo 2 by its title bar 300 px right, 150 down.

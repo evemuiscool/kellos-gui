@@ -1,5 +1,5 @@
-# rust-os: start the GUI with a terminal at the first console login.
-# Installed as /disk/etc/profile.d/gui.sh by tools/install-rustos.sh; rust-os's
+# kellos: start the GUI with a terminal at the first console login.
+# Installed as /disk/etc/profile.d/gui.sh by tools/install-kellos.sh; kellos's
 # /etc/profile sources it. It starts at once, with no countdown. In the GUI Ctrl+Alt+T
 # opens another terminal, and Ctrl+Alt+Backspace comes back to this console shell,
 # where `gui` starts it again. Disable: rm /disk/etc/profile.d/gui.sh

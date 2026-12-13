@@ -1,4 +1,4 @@
-//! The rust-os GUI compositor (display server).
+//! The kellos GUI compositor (display server).
 //!
 //!   compositor [--backend auto|vk|fb|headless|host] [--fb /dev/fb0] [--size WxH]
 //!              [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...
@@ -84,10 +84,10 @@ fn apps(terminal: Option<&str>) -> Vec<panel::App> {
         let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), "edit" => "Text Editor".to_string(), "files" => "Files".to_string(), n => n.to_string() };
         apps.push(panel::App { label, argv: vec![path], ..Default::default() });
     }
-    // On rust-os: shut down and restart, the orderly way (BusyBox poweroff/reboot ask
+    // On kellos: shut down and restart, the orderly way (BusyBox poweroff/reboot ask
     // init, which is the kernel: every program is asked to exit, disks are synced).
     // Not on another OS (host tests), where they'd mean that machine.
-    if std::fs::read_to_string("/proc/version").is_ok_and(|v| v.starts_with("rust-os")) {
+    if std::fs::read_to_string("/proc/version").is_ok_and(|v| v.starts_with("kellos")) {
         apps.push(panel::App { label: "Restart".into(), argv: vec!["/bin/reboot".into()],
             confirm: Some("Click again to restart".into()), sep: true });
         apps.push(panel::App { label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],

@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
-# Boot rust-os in QEMU (no window), with the GUI on its disk, start the compositor and
+# Boot kellos in QEMU (no window), with the GUI on its disk, start the compositor and
 # the demo from its shell by typing over the QEMU monitor, move and click the PS/2
 # mouse, and save screenshots.
 #
-#   tools/qemu-rustos.sh [RUST_OS_DIR]     (default ../rust-os)
-#   GUI_APP=term tools/qemu-rustos.sh       the terminal instead: commands in bash, a
+#   tools/qemu-kellos.sh [KELLOS_DIR]     (default ../kellos)
+#   GUI_APP=term tools/qemu-kellos.sh       the terminal instead: commands in bash, a
 #                                           resize by the window's corner
-#   GUI_APP=boot tools/qemu-rustos.sh       boot straight into the GUI (gui-autostart.sh),
+#   GUI_APP=boot tools/qemu-kellos.sh       boot straight into the GUI (gui-autostart.sh),
 #                                           Ctrl+Alt+T, then back to the console
-#   GUI_APP=taskbar tools/qemu-rustos.sh    boot into the GUI, start Demo from the
+#   GUI_APP=taskbar tools/qemu-kellos.sh    boot into the GUI, start Demo from the
 #                                           launcher menu, minimise and restore it
 #
 # Output: target/qemu/shot*.png and target/qemu/serial.log. The binaries go to /disk/gui
-# on a copy of rust-os's disk.img (target/qemu/disk.img); rust-os's own is not touched.
+# on a copy of kellos's disk.img (target/qemu/disk.img); kellos's own is not touched.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 gui=$PWD
-os=$(cd "${1:-../rust-os}" && pwd)
+os=$(cd "${1:-../kellos}" && pwd)
 out=$gui/target/qemu
 mkdir -p "$out"
 rm -f "$out"/shot*.p?m "$out"/shot*.png
 
 (cd "$os" && cargo build -q 2>/dev/null)
-# The disk: a copy of rust-os's, with the GUI on it.
+# The disk: a copy of kellos's, with the GUI on it.
 cp "$os/disk.img" "$out/disk.img"
-if [ "${GUI_APP:-demo}" = boot ] || [ "${GUI_APP:-demo}" = taskbar ]; then tools/install-rustos.sh "$out/disk.img" >/dev/null
-else tools/install-rustos.sh --no-autostart "$out/disk.img" >/dev/null; fi
+if [ "${GUI_APP:-demo}" = boot ] || [ "${GUI_APP:-demo}" = taskbar ]; then tools/install-kellos.sh "$out/disk.img" >/dev/null
+else tools/install-kellos.sh --no-autostart "$out/disk.img" >/dev/null; fi
 
 mon=$out/mon.sock
 rm -f "$mon" "$out/q.pid"
-RUSTOS_DISK="$out/disk.img" RUSTOS_DISPLAY=none RUSTOS_SERIAL="file:$out/serial.log" \
-RUSTOS_QEMU_EXTRA="-monitor unix:$mon,server,nowait -daemonize -pidfile $out/q.pid" \
-    "$os/tools/runner.sh" "$os/target/x86_64-rust_os/debug/rust-os"
+KELLOS_DISK="$out/disk.img" KELLOS_DISPLAY=none KELLOS_SERIAL="file:$out/serial.log" \
+KELLOS_QEMU_EXTRA="-monitor unix:$mon,server,nowait -daemonize -pidfile $out/q.pid" \
+    "$os/tools/runner.sh" "$os/target/x86_64-kellos/debug/kellos"
 trap 'kill "$(cat "$out/q.pid")" 2>/dev/null || true' EXIT
 
 m() { echo "$1" | socat - "unix-connect:$mon" >/dev/null; }
@@ -137,7 +137,7 @@ for _ in 1 2 3 4 5; do m "mouse_move -88 -52"; sleep 0.1; done
 sleep 0.5
 m "mouse_button 1"; sleep 0.2; m "mouse_button 0"
 sleep 1
-typeline "typed on rust-os"
+typeline "typed on kellos"
 sleep 1
 shot shot2-clicked
 # Ctrl+Alt+Backspace: the compositor quits, the console comes back.

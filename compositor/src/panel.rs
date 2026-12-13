@@ -227,7 +227,7 @@ impl Panel {
     }
 }
 
-/// "Fri 11 Dec  21:30", UTC (rust-os has no time zones yet).
+/// "Fri 11 Dec  21:30", UTC (kellos has no time zones yet).
 pub fn clock_text(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = (secs / 86_400) as i64;
@@ -276,6 +276,6 @@ mod tests {
     #[test]
     fn ellipsize_cuts_long_titles() {
         assert_eq!(ellipsize("bash", 10), "bash");
-        assert_eq!(ellipsize("root@rust-os: /home", 10), "root@ru...");
+        assert_eq!(ellipsize("root@kellos: /home", 10), "root@ke...");
     }
 }

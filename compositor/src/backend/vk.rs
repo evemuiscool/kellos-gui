@@ -1,5 +1,5 @@
 //! Vulkan straight to a monitor through VK_KHR_display: no window system, no DRM, the
-//! GPU driver's own display engine (on rust-os: NVIDIA's closed ICD on the RTX 2080 Ti).
+//! GPU driver's own display engine (on kellos: NVIDIA's closed ICD on the RTX 2080 Ti).
 //! Input is evdev (evdev.rs), as with fb.
 //!
 //! The GPU composites. comp.rs hands over a scene: layers bottom to top (background,
@@ -20,7 +20,7 @@
 //! starts without it and --backend auto falls back to fb. That also means the
 //! compositor must be dynamically linked: a static glibc binary cannot load the driver.
 //! Every line logged here also goes to /dev/kmsg, so a bare-metal run ends up in
-//! rust-os's USB-stick log.
+//! kellos's USB-stick log.
 use super::{console, evdev::Inputs, Backend};
 use crate::comp::{Input, Scene};
 use ash::{khr, vk};
@@ -452,7 +452,7 @@ unsafe fn probe(instance: &ash::Instance, disp: &khr::display::Instance, want: O
 }
 
 unsafe fn make_instance(entry: &ash::Entry, exts: &[*const std::ffi::c_char]) -> std::io::Result<ash::Instance> {
-    let app = vk::ApplicationInfo::default().application_name(c"rust-os-gui compositor").api_version(vk::API_VERSION_1_1);
+    let app = vk::ApplicationInfo::default().application_name(c"kellos-gui compositor").api_version(vk::API_VERSION_1_1);
     entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(exts), None)
         .map_err(|r| err("vkCreateInstance", r))
 }

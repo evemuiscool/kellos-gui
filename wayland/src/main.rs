@@ -1,5 +1,5 @@
 //! wlbridge: a Wayland display server that shows its clients' windows as windows of the
-//! rust-os-gui compositor, the way XWayland shows X clients on a Wayland desktop. GTK
+//! kellos-gui compositor, the way XWayland shows X clients on a Wayland desktop. GTK
 //! apps (Firefox) speak Wayland; the compositor keeps its own protocol.
 //!
 //! Each xdg_toplevel is one native window. Its content is the toplevel's surface tree
@@ -777,7 +777,7 @@ impl Bridge {
             }
             Output => {
                 // ~96 dpi for the physical size.
-                c.send(Ev::new(new, 0).i(0).i(0).i(sw * 254 / 960).i(sh * 254 / 960).i(0).s("rust-os").s("display").i(0));
+                c.send(Ev::new(new, 0).i(0).i(0).i(sw * 254 / 960).i(sh * 254 / 960).i(0).s("kellos").s("display").i(0));
                 c.send(Ev::new(new, 1).u(3).i(sw).i(sh).i(60000));
                 if v >= 2 { c.send(Ev::new(new, 3).i(1)); c.send(Ev::new(new, 2)); }
             }

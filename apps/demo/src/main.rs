@@ -23,7 +23,7 @@ impl App {
             let mut c = self.win.canvas();
             c.fill(Rect::new(0, 0, w, h), theme::BG);
             c.fill(Rect::new(0, 0, w, 40), self.accent);
-            c.text(12, 12, "Hello from the rust-os GUI", rgb(255, 255, 255));
+            c.text(12, 12, "Hello from the kellos GUI", rgb(255, 255, 255));
             let names = ["Red", "Green", "Blue"];
             for (i, name) in names.iter().enumerate() {
                 clicked[i] = ui::button(&mut c, &p, Rect::new(12 + i as i32 * 96, 56, 88, 28), name);

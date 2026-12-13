@@ -1,8 +1,8 @@
-# rust-os-gui
+# kellos-gui
 
-The GUI for [rust-os](../rust-os): a display server (compositor), its protocol, a
+The GUI for [kellos](../kellos): a display server (compositor), its protocol, a
 client library with the start of a widget toolkit, and apps. Not Wayland, not X: its own
-small protocol. Runs on rust-os and on Linux.
+small protocol. Runs on kellos and on Linux.
 
 ```
 proto/       wire protocol: one SOCK_SEQPACKET message per request/event, pixels in memfds (SCM_RIGHTS)
@@ -15,9 +15,9 @@ apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+Pg
 apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
 apps/files/  file manager: sortable list, rename/delete/new folder, copy/move, opens files in edit
 wayland/     wlbridge: a Wayland server whose toplevels become native windows (GTK apps, Firefox)
-tools/       ppm2png.py (screenshots), build-rustos.sh (binaries for rust-os),
-             install-rustos.sh (put them on a rust-os disk image),
-             qemu-rustos.sh (boot rust-os in QEMU and drive the GUI)
+tools/       ppm2png.py (screenshots), build-kellos.sh (binaries for kellos),
+             install-kellos.sh (put them on a kellos disk image),
+             qemu-kellos.sh (boot kellos in QEMU and drive the GUI)
 ```
 
 ## Running
@@ -29,7 +29,7 @@ cargo run -p compositor --features host -- --backend host --size 1280x800 --exec
 # No screen at all, driven by a script, with screenshots:
 cargo run -p compositor -- --backend headless --size 1024x640 --script tests/demo.script
 python3 tools/ppm2png.py target/shot2.ppm shot2.png
-# rust-os or a Linux text console: Vulkan to the monitor if there is one, else /dev/fb0;
+# kellos or a Linux text console: Vulkan to the monitor if there is one, else /dev/fb0;
 # /dev/input/event* for input
 compositor --exec demo
 compositor --mode 2560x1440 --scale 1 --exec demo   # pick the mode and the scale
@@ -46,15 +46,15 @@ time, so the compositor is a dynamically linked glibc binary; `cargo test -p com
 checks on every Vulkan device the host has that the GPU draws exactly what the CPU
 compositor does. The shaders' SPIR-V is committed; `tools/build-shaders.sh` rebuilds it.
 
-On rust-os, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
+On kellos, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
 the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
 
 ```sh
-tools/qemu-rustos.sh            # rust-os checked out at ../rust-os
+tools/qemu-kellos.sh            # kellos checked out at ../kellos
 ```
 
-On rust-os by hand: `tools/install-rustos.sh ../rust-os/disk.img` builds the binaries
-and puts them (and glibc, if missing) on the disk. For the Vulkan backend run rust-os's
+On kellos by hand: `tools/install-kellos.sh ../kellos/disk.img` builds the binaries
+and puts them (and glibc, if missing) on the disk. For the Vulkan backend run kellos's
 `tools/install-vulkan.sh` on it too. Then run `/disk/gui/compositor --exec /disk/gui/demo`.
 
 Wayland apps run under `wlbridge`, which listens on `$XDG_RUNTIME_DIR/wayland-gui-0`
@@ -80,17 +80,17 @@ Firefox works too).
 
 - Compositing on the GPU (Vulkan, VK_KHR_display) or in software with damage
   tracking (fbdev, host window via winit + softbuffer, headless); evdev input ✅
-- Runs on rust-os (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
+- Runs on kellos (QEMU): fbdev, PS/2 mouse and keyboard through its evdev ✅
 - Server-side decorations, focus, raise, move, close, implicit pointer grab ✅
 - Keyboard: evdev codes + US-layout text and modifiers to the focused window ✅
-- Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti with GPU
+- Runs on kellos on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti with GPU
   compositing ✅
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
 - Maximise and fullscreen (also xdg_toplevel set_maximized/set_fullscreen) ✅
 - Clipboard (text, any size, via memfd) ✅
-- Taskbar: launcher menu, Restart / Shut Down (on rust-os) ✅
+- Taskbar: launcher menu, Restart / Shut Down (on kellos) ✅
 - Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
-  data device): GTK 3/4 apps and Firefox on the host ✅, on rust-os ✅
+  data device): GTK 3/4 apps and Firefox on the host ✅, on kellos ✅
 - Popups outside their window, client-side decorations without the native frame ❌
 - A fuller toolkit ❌
 
