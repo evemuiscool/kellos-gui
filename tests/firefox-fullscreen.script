@@ -1,0 +1,16 @@
+# Firefox modes through wlbridge (host only: needs firefox-esr). F11 is Firefox's own
+# fullscreen (xdg_toplevel.set_fullscreen -> SetMode), Alt+F10 the compositor's maximise.
+spawn target/debug/wlbridge --exec tools/wl-firefox.sh
+wait_windows 1
+sleep 8000
+screenshot target/fs0.ppm
+key 87
+sleep 2500
+screenshot target/fs1.ppm
+key 87
+sleep 2500
+screenshot target/fs2.ppm
+chord 56 68
+sleep 2500
+screenshot target/fs3.ppm
+quit

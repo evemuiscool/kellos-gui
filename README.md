@@ -72,7 +72,9 @@ both ways through the compositor's. `WLBRIDGE_DEBUG=1` logs every request and ev
 
 Ctrl+Alt+Backspace quits the compositor. Alt+Tab cycles windows, Alt+F4 closes one.
 Drag a window by its title bar (or Alt+drag anywhere in it); the X closes it. Resize by
-dragging an edge or corner, or Alt+right drag.
+dragging an edge or corner, or Alt+right drag. Maximise with the title bar's square
+button, a double click on the title bar or Alt+F10; Alt+F11 is fullscreen (F11 in
+Firefox works too).
 
 ## Status
 
@@ -84,9 +86,10 @@ dragging an edge or corner, or Alt+right drag.
 - Runs on rust-os on bare metal: fbdev ✅, Vulkan on the RTX 2080 Ti with GPU
   compositing ✅
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
+- Maximise and fullscreen (also xdg_toplevel set_maximized/set_fullscreen) ✅
 - Clipboard (text, any size, via memfd) ✅
 - Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
-  data device): GTK 3/4 apps and Firefox on the host ✅, on rust-os ❌
+  data device): GTK 3/4 apps and Firefox on the host ✅, on rust-os ✅
 - Popups outside their window, client-side decorations without the native frame ❌
 - A fuller toolkit ❌
 

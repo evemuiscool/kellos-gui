@@ -186,7 +186,7 @@ impl Window {
     /// buffer) and return true: the app then redraws everything and commits it.
     pub fn configure(&mut self, conn: &Connection, e: &Event) -> io::Result<bool> {
         match *e {
-            Event::Configure { id, width, height } if id == self.id => {
+            Event::Configure { id, width, height, .. } if id == self.id => {
                 if (width as i32, height as i32) != (self.width(), self.height()) { self.resize(conn, width, height)?; }
                 Ok(true)
             }
@@ -196,6 +196,11 @@ impl Window {
 
     pub fn set_title(&self, conn: &Connection, title: &str) -> io::Result<()> {
         conn.send(&Request::SetTitle { id: self.id, title: title.into() }, &[])
+    }
+
+    /// Ask for a window mode (proto::MODE_*).
+    pub fn set_mode(&self, conn: &Connection, mode: u32) -> io::Result<()> {
+        conn.send(&Request::SetMode { id: self.id, mode }, &[])
     }
 
     pub fn destroy(self, conn: &Connection) -> io::Result<()> { conn.send(&Request::Destroy { id: self.id }, &[]) }

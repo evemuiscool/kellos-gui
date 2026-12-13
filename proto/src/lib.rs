@@ -15,6 +15,12 @@
 //! buttons are Linux evdev codes (BTN_LEFT ...), keys are evdev key codes plus the text
 //! they type on a US layout (so clients need no keymap) and the modifiers held.
 //!
+//! Window modes: a window is normal, maximised (filling the screen above the taskbar,
+//! title bar kept) or fullscreen (the whole screen, no decorations, over the taskbar).
+//! The user switches with the title bar's maximise button, a double click on the title
+//! bar, Alt+F10 (maximise) and Alt+F11 (fullscreen); a client asks with `SetMode`.
+//! Either way the compositor sends `Configure` with the new size and `state` bits.
+//!
 //! Clipboard: the compositor keeps one text clipboard. `SetClipboard` hands it the text
 //! in a memfd (`len` bytes of UTF-8); `GetClipboard` is answered by `Clipboard` with
 //! the same serial and a memfd of its own (no fd when the clipboard is empty), so text
@@ -39,6 +45,16 @@ pub const MOD_CTRL: u32 = 2;
 pub const MOD_ALT: u32 = 4;
 pub const MOD_SUPER: u32 = 8;
 pub const MOD_CAPS: u32 = 16;
+
+// Window modes (`Request::SetMode`).
+pub const MODE_NORMAL: u32 = 0;
+pub const MODE_MAXIMIZED: u32 = 1;
+pub const MODE_FULLSCREEN: u32 = 2;
+pub const MODE_MINIMIZED: u32 = 3;
+
+// Window state bits (`Event::Configure::state`).
+pub const STATE_MAXIMIZED: u32 = 1;
+pub const STATE_FULLSCREEN: u32 = 2;
 
 // Buttons (evdev codes).
 pub const BTN_LEFT: u32 = 0x110;
@@ -101,14 +117,17 @@ pub enum Request {
     SetClipboard { len: u32 },
     /// Ask for the clipboard text: answered by `Event::Clipboard` with this serial.
     GetClipboard { serial: u32 },
+    /// Ask for a window mode (MODE_*): maximised, fullscreen, back to normal, minimised.
+    SetMode { id: u32, mode: u32 },
 }
 
 /// Compositor -> client.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Welcome { version: u32, screen_width: u32, screen_height: u32 },
-    /// The compositor would like the window to be this size (attach a new buffer).
-    Configure { id: u32, width: u32, height: u32 },
+    /// The compositor would like the window to be this size (attach a new buffer);
+    /// `state`: STATE_* bits (maximised, fullscreen).
+    Configure { id: u32, width: u32, height: u32, state: u32 },
     /// The last commit was taken: the buffer may be drawn into again.
     FrameDone { id: u32 },
     PointerMotion { id: u32, x: i32, y: i32 },
@@ -135,6 +154,7 @@ mod op {
     pub const DESTROY: u16 = 6;
     pub const SET_CLIPBOARD: u16 = 7;
     pub const GET_CLIPBOARD: u16 = 8;
+    pub const SET_MODE: u16 = 9;
     pub const WELCOME: u16 = 101;
     pub const CONFIGURE: u16 = 102;
     pub const FRAME_DONE: u16 = 103;
@@ -192,6 +212,7 @@ impl Request {
             Destroy { id } => W::new(op::DESTROY).u32(*id),
             SetClipboard { len } => W::new(op::SET_CLIPBOARD).u32(*len),
             GetClipboard { serial } => W::new(op::GET_CLIPBOARD).u32(*serial),
+            SetMode { id, mode } => W::new(op::SET_MODE).u32(*id).u32(*mode),
         }.0
     }
 
@@ -206,6 +227,7 @@ impl Request {
             op::DESTROY => Request::Destroy { id: r.u32()? },
             op::SET_CLIPBOARD => Request::SetClipboard { len: r.u32()? },
             op::GET_CLIPBOARD => Request::GetClipboard { serial: r.u32()? },
+            op::SET_MODE => Request::SetMode { id: r.u32()?, mode: r.u32()? },
             o => return Err(bad(&format!("unknown request {}", o))),
         })
     }
@@ -216,7 +238,7 @@ impl Event {
         use Event::*;
         match self {
             Welcome { version, screen_width, screen_height } => W::new(op::WELCOME).u32(*version).u32(*screen_width).u32(*screen_height),
-            Configure { id, width, height } => W::new(op::CONFIGURE).u32(*id).u32(*width).u32(*height),
+            Configure { id, width, height, state } => W::new(op::CONFIGURE).u32(*id).u32(*width).u32(*height).u32(*state),
             FrameDone { id } => W::new(op::FRAME_DONE).u32(*id),
             PointerMotion { id, x, y } => W::new(op::POINTER_MOTION).u32(*id).i32(*x).i32(*y),
             PointerButton { id, button, pressed } => W::new(op::POINTER_BUTTON).u32(*id).u32(*button).u32(*pressed as u32),
@@ -233,7 +255,7 @@ impl Event {
         let mut r = R { b, p: 0 };
         Ok(match r.u16()? {
             op::WELCOME => Event::Welcome { version: r.u32()?, screen_width: r.u32()?, screen_height: r.u32()? },
-            op::CONFIGURE => Event::Configure { id: r.u32()?, width: r.u32()?, height: r.u32()? },
+            op::CONFIGURE => Event::Configure { id: r.u32()?, width: r.u32()?, height: r.u32()?, state: r.u32()? },
             op::FRAME_DONE => Event::FrameDone { id: r.u32()? },
             op::POINTER_MOTION => Event::PointerMotion { id: r.u32()?, x: r.i32()?, y: r.i32()? },
             op::POINTER_BUTTON => Event::PointerButton { id: r.u32()?, button: r.u32()?, pressed: r.u32()? != 0 },
@@ -417,6 +439,7 @@ mod tests {
             Request::Destroy { id: 7 },
             Request::SetClipboard { len: 12 },
             Request::GetClipboard { serial: 3 },
+            Request::SetMode { id: 7, mode: MODE_FULLSCREEN },
         ];
         for r in reqs { assert_eq!(Request::decode(&r.encode()).unwrap(), r); }
         let evs = [
@@ -426,6 +449,7 @@ mod tests {
             Event::Key { id: 1, code: 30, value: 1, mods: MOD_SHIFT, text: "A".into() },
             Event::Scroll { id: 1, delta: -2 },
             Event::Clipboard { serial: 3, len: 99 },
+            Event::Configure { id: 1, width: 1920, height: 1080, state: STATE_FULLSCREEN },
         ];
         for e in evs { assert_eq!(Event::decode(&e.encode()).unwrap(), e); }
         assert!(Request::decode(&[1]).is_err());

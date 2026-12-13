@@ -11,7 +11,11 @@
 //!
 //! Pixels: wl_shm buffers are copied (their damaged rectangles only) into the surface
 //! when committed and released at once; changed rectangles are recomposited into the
-//! native buffer. Frame callbacks fire on a 60 Hz tick. Input: native pointer/key
+//! native buffer, but never while the compositor may still be copying the last Commit
+//! out of it: a window waits for FrameDone before it is drawn into again (else the
+//! compositor could take a half-drawn frame, which flickers). Frame callbacks fire on
+//! a 60 Hz tick. Maximise, fullscreen and minimise requests go to the compositor
+//! (SetMode); its Configure state comes back as the xdg_toplevel states. Input: native pointer/key
 //! events become wl_pointer/wl_keyboard events (a US XKB keymap, evdev key codes as is).
 //! Clipboard: text only, through the compositor's clipboard.
 //!
@@ -125,6 +129,8 @@ struct Surface {
     popup_rect: Rect,
     positioner: Positioner,
     grab: bool,
+    /// A mode asked for before the toplevel had a native window (proto::MODE_*).
+    want_mode: Option<u32>,
 }
 
 impl Surface {
@@ -187,7 +193,12 @@ struct Window {
     popups: Vec<u32>,
     /// The size the compositor last asked for (0: none yet).
     size: (i32, i32),
+    /// The compositor's state bits from that Configure (proto::STATE_*).
+    state: u32,
     focused: bool,
+    /// A Commit is out and its FrameDone has not come back: the compositor may be
+    /// reading the buffer.
+    busy: bool,
 }
 
 struct Client {
@@ -973,8 +984,11 @@ impl Bridge {
         let c = self.cl(ci);
         let Some(s) = c.surfaces.get(&sid) else { return };
         let top = s.role_obj;
-        let (size, focused) = c.windows.get(&sid).map(|w| (w.size, w.focused)).unwrap_or(((0, 0), false));
+        let (size, state, focused) = c.windows.get(&sid).map(|w| (w.size, w.state, w.focused)).unwrap_or(((0, 0), 0, false));
         let mut states = Vec::new();
+        // xdg_toplevel states: 1 maximized, 2 fullscreen, 4 activated.
+        if state & proto::STATE_MAXIMIZED != 0 { states.extend_from_slice(&1u32.to_ne_bytes()); }
+        if state & proto::STATE_FULLSCREEN != 0 { states.extend_from_slice(&2u32.to_ne_bytes()); }
         if focused { states.extend_from_slice(&4u32.to_ne_bytes()); }
         c.send(Ev::new(top, 0).i(size.0).i(size.1).arr(&states));
         self.xdg_configure(ci, sid);
@@ -999,8 +1013,11 @@ impl Bridge {
             self.native_send(&NReq::CreateWindow { id: native, width: w as u32, height: h as u32, title }, &[]);
             let buf = match NativeBuf::new(w, h) { Ok(b) => b, Err(e) => { eprintln!("wlbridge: {}", e); return; } };
             self.native_send(&NReq::Attach { id: native, width: w as u32, height: h as u32, stride: w as u32 * 4 }, &[buf.fd.as_raw_fd()]);
-            let win = Window { native, buf, damage: Rect::new(0, 0, w, h), popups: Vec::new(), size: (0, 0), focused: false };
+            let win = Window { native, buf, damage: Rect::new(0, 0, w, h), popups: Vec::new(), size: (0, 0), state: 0, focused: false, busy: false };
             self.windows.insert(native, (ci, sid));
+            if let Some(mode) = self.cl(ci).surfaces.get_mut(&sid).and_then(|s| s.want_mode.take()) {
+                self.native_send(&NReq::SetMode { id: native, mode }, &[]);
+            }
             let c = self.cl(ci);
             c.windows.insert(sid, win);
             for (o, _) in c.of_kind(|k| k == Kind::Output) { c.send(Ev::new(sid, 0).u(o)); }
@@ -1091,7 +1108,26 @@ impl Bridge {
                     self.native_send(&NReq::SetTitle { id: native, title: t }, &[]);
                 }
             }
-            _ => {} // parent, app id, move/resize (the compositor's title bar does that), min/max/fullscreen
+            9..=13 => {
+                // set/unset_maximized, set/unset_fullscreen, set_minimized
+                let mode = match op {
+                    9 => proto::MODE_MAXIMIZED,
+                    11 => proto::MODE_FULLSCREEN,
+                    13 => proto::MODE_MINIMIZED,
+                    _ => proto::MODE_NORMAL,
+                };
+                let c = self.cl(ci);
+                match c.windows.get(&sid) {
+                    Some(w) => {
+                        let native = w.native;
+                        self.native_send(&NReq::SetMode { id: native, mode }, &[]);
+                    }
+                    None => if mode != proto::MODE_MINIMIZED {
+                        if let Some(s) = c.surfaces.get_mut(&sid) { s.want_mode = Some(mode); }
+                    }
+                }
+            }
+            _ => {} // parent, app id, move/resize (the compositor's title bar does that)
         }
         Ok(())
     }
@@ -1425,9 +1461,9 @@ impl Bridge {
         if n == 0 { eprintln!("wlbridge: the compositor went away"); std::process::exit(0); }
         let Ok(e) = NEvent::decode(&buf[..n]) else { return };
         match e {
-            NEvent::Configure { id, width, height } => {
+            NEvent::Configure { id, width, height, state } => {
                 if let Some(&(ci, root)) = self.windows.get(&id) {
-                    if let Some(w) = self.cl(ci).windows.get_mut(&root) { w.size = (width as i32, height as i32); }
+                    if let Some(w) = self.cl(ci).windows.get_mut(&root) { w.size = (width as i32, height as i32); w.state = state; }
                     self.send_toplevel_configure(ci, root);
                 }
             }
@@ -1448,7 +1484,12 @@ impl Bridge {
                 }
             }
             NEvent::Clipboard { serial, len } => self.paste(serial, len, fds),
-            NEvent::Welcome { .. } | NEvent::FrameDone { .. } => {}
+            NEvent::FrameDone { id } => {
+                if let Some(&(ci, root)) = self.windows.get(&id) {
+                    if let Some(w) = self.cl(ci).windows.get_mut(&root) { w.busy = false; }
+                }
+            }
+            NEvent::Welcome { .. } => {}
         }
     }
 
@@ -1456,10 +1497,12 @@ impl Bridge {
     fn present(&mut self) {
         for ci in 0..self.clients.len() {
             let Some(c) = self.clients[ci].as_mut() else { continue };
-            let roots: Vec<u32> = c.windows.iter().filter(|(_, w)| !w.damage.is_empty()).map(|(r, _)| *r).collect();
+            let roots: Vec<u32> = c.windows.iter().filter(|(_, w)| !w.damage.is_empty() && !w.busy).map(|(r, _)| *r).collect();
             for root in roots {
                 let c = self.clients[ci].as_mut().unwrap();
-                let r = std::mem::take(&mut c.windows.get_mut(&root).unwrap().damage);
+                let w = c.windows.get_mut(&root).unwrap();
+                let r = std::mem::take(&mut w.damage);
+                w.busy = true;
                 c.composite(root, r);
                 let native = c.windows[&root].native;
                 self.native_send(&NReq::Commit { id: native, x: r.x, y: r.y, w: r.w, h: r.h }, &[]);

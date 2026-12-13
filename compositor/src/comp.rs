@@ -32,6 +32,14 @@
 //! minimised one: bring it back), the clock. Windows are placed and moved so their
 //! title bars stay above it.
 //!
+//! Modes: a window can be maximised (the screen above the taskbar, title bar kept) or
+//! fullscreen (the whole screen, no decorations, drawn over the taskbar while it is the
+//! top window). The title bar's maximise button, a double click on the title bar or
+//! Alt+F10 toggle maximised; Alt+F11 toggles fullscreen; clients ask with `SetMode`.
+//! The window moves at once and the client is sent a `Configure` with the new size and
+//! state; until it attaches a buffer that size, its old content shows at the new place.
+//! Leaving either mode goes back to the size and place it had before.
+//!
 //! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Ctrl+Alt+T asks
 //! for a new terminal (`new_terminal`), Alt+Tab focuses the next window (bringing back
 //! a minimised one), Alt+F4 asks the focused one to close, Super opens the launcher
@@ -53,6 +61,13 @@ const TITLE_UNFOCUSED: Color = rgb(0x3B, 0x42, 0x52);
 const TITLE_TEXT: Color = rgb(0xEC, 0xEF, 0xF4);
 const TITLE_TEXT_DIM: Color = rgb(0x9A, 0xA3, 0xB5);
 const CLOSE_HOVER: Color = rgb(0xBF, 0x61, 0x6A);
+const BUTTON_HOVER: Color = rgb(0x5E, 0x68, 0x7E);
+/// Two presses on a title bar within this are a double click.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A window's mode.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode { Normal, Maximized, Fullscreen }
 
 /// Input from a backend (or a script).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,6 +141,13 @@ struct Window {
     /// where it is when the new size arrives.
     anchor_right: Option<i32>,
     anchor_bottom: Option<i32>,
+    mode: Mode,
+    /// The mode to go back to when fullscreen ends.
+    before_full: Mode,
+    /// Content rectangle to go back to from maximised / fullscreen.
+    normal: Rect,
+    /// State bits (STATE_*) the client was last told.
+    state_sent: u32,
 }
 
 /// Edges of a resize (bits).
@@ -142,12 +164,21 @@ pub const MIN_H: i32 = 32;
 
 /// What the pointer is over.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hit { Content, Title, Close, Resize(u8) }
+enum Hit { Content, Title, Close, Max, Resize(u8) }
 
 impl Window {
     fn new(client: usize, id: u32, layer: u64, title: String, x: i32, y: i32, w: i32, h: i32) -> Window {
         Window { client, id, layer, title, x, y, w, h, surface: Vec::new(), dirty: Vec::new(), buffer: None, mapped: false,
-            minimized: false, configured: None, want: None, anchor_right: None, anchor_bottom: None }
+            minimized: false, configured: None, want: None, anchor_right: None, anchor_bottom: None,
+            mode: Mode::Normal, before_full: Mode::Normal, normal: Rect::new(x, y, w, h), state_sent: 0 }
+    }
+
+    /// Fullscreen windows have no title bar or border.
+    fn decorated(&self) -> bool { self.mode != Mode::Fullscreen }
+    fn title_h(&self) -> i32 { if self.decorated() { TITLE } else { 0 } }
+    fn border(&self) -> i32 { if self.decorated() { BORDER } else { 0 } }
+    fn state(&self) -> u32 {
+        match self.mode { Mode::Normal => 0, Mode::Maximized => proto::STATE_MAXIMIZED, Mode::Fullscreen => proto::STATE_FULLSCREEN }
     }
 
     /// On screen: mapped and not minimised.
@@ -161,7 +192,10 @@ impl Window {
         if !self.grip().contains(x, y) { return None; }
         if self.content().contains(x, y) { return Some(Hit::Content); }
         if self.close_button().contains(x, y) { return Some(Hit::Close); }
+        if self.max_button().contains(x, y) { return Some(Hit::Max); }
         let f = self.frame();
+        // Only a normal window can be resized from its edges.
+        if self.mode != Mode::Normal { return f.contains(x, y).then_some(Hit::Title); }
         let mut e = 0;
         if x < f.x + BORDER { e |= LEFT; }
         if x >= f.right() - BORDER { e |= RIGHT; }
@@ -179,9 +213,20 @@ impl Window {
     }
 
     fn content(&self) -> Rect { Rect::new(self.x, self.y, self.w, self.h) }
-    fn frame(&self) -> Rect { Rect::new(self.x - BORDER, self.y - TITLE - BORDER, self.w + 2 * BORDER, self.h + TITLE + 2 * BORDER) }
-    fn title_bar(&self) -> Rect { Rect::new(self.x, self.y - TITLE, self.w, TITLE) }
-    fn close_button(&self) -> Rect { Rect::new(self.x + self.w - TITLE + 3, self.y - TITLE + 3, TITLE - 6, TITLE - 6) }
+    fn frame(&self) -> Rect {
+        let (t, b) = (self.title_h(), self.border());
+        Rect::new(self.x - b, self.y - t - b, self.w + 2 * b, self.h + t + 2 * b)
+    }
+    fn title_bar(&self) -> Rect { Rect::new(self.x, self.y - self.title_h(), self.w, self.title_h()) }
+    fn close_button(&self) -> Rect {
+        if !self.decorated() { return Rect::default(); }
+        Rect::new(self.x + self.w - TITLE + 3, self.y - TITLE + 3, TITLE - 6, TITLE - 6)
+    }
+    /// Maximise / restore, left of the close button.
+    fn max_button(&self) -> Rect {
+        if !self.decorated() { return Rect::default(); }
+        Rect::new(self.x + self.w - 2 * TITLE + 3, self.y - TITLE + 3, TITLE - 6, TITLE - 6)
+    }
     /// Screen rect -> surface rect.
     fn local(&self, r: Rect) -> Rect { let f = self.frame(); r.offset(-f.x, -f.y) }
 
@@ -197,25 +242,53 @@ impl Window {
     fn alloc(&mut self) {
         let f = self.frame();
         self.surface = vec![BLANK; f.w as usize * f.h as usize];
-        Canvas::new(&mut self.surface, f.w, f.h, f.w as usize).outline(Rect::new(0, 0, f.w, f.h), BORDER_COLOR);
+        if self.decorated() { Canvas::new(&mut self.surface, f.w, f.h, f.w as usize).outline(Rect::new(0, 0, f.w, f.h), BORDER_COLOR); }
         self.dirty = vec![Rect::new(0, 0, f.w, f.h)];
     }
 
-    /// Draw the title bar (title, close button) into the surface.
-    fn decorate(&mut self, focused: bool, close_hover: bool) {
-        let (f, tb, cb) = (self.frame(), self.local(self.title_bar()), self.local(self.close_button()));
+    /// Copy what the current buffer has into the content (after `alloc`, when the
+    /// window changes mode before the client has drawn at the new size).
+    fn refill(&mut self) {
+        let Some(b) = self.buffer.as_ref() else { return };
+        let (fw, ox, oy) = (self.frame().w as usize, self.border(), self.border() + self.title_h());
+        let (w, h) = (b.width.min(self.w) as usize, b.height.min(self.h));
+        for row in 0..h {
+            let d = (row + oy) as usize * fw + ox as usize;
+            self.surface[d..d + w].copy_from_slice(&b.row(row)[..w]);
+        }
+    }
+
+    /// Draw the title bar (title, maximise and close buttons) into the surface;
+    /// `hover`: the button the pointer is over.
+    fn decorate(&mut self, focused: bool, hover: Option<Hit>) {
+        if !self.decorated() { return; }
+        let (f, tb, cb, mb) = (self.frame(), self.local(self.title_bar()), self.local(self.close_button()), self.local(self.max_button()));
+        let maximized = self.mode == Mode::Maximized;
         let mut c = Canvas::new(&mut self.surface, f.w, f.h, f.w as usize);
         c.fill(tb, if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
-        if close_hover { c.fill(cb, CLOSE_HOVER); }
-        // The title, clipped so it can't run under the close button.
-        c.set_clip(Rect::new(tb.x + 8, tb.y, cb.x - tb.x - 12, TITLE));
+        if hover == Some(Hit::Close) { c.fill(cb, CLOSE_HOVER); }
+        if hover == Some(Hit::Max) { c.fill(mb, BUTTON_HOVER); }
+        // The title, clipped so it can't run under the buttons.
+        c.set_clip(Rect::new(tb.x + 8, tb.y, mb.x - tb.x - 12, TITLE));
         c.text(tb.x + 8, tb.y + (TITLE - 16) / 2, &self.title, if focused { TITLE_TEXT } else { TITLE_TEXT_DIM });
         c.set_clip(Rect::new(0, 0, f.w, f.h));
         // The close button's X.
-        let col = if focused || close_hover { TITLE_TEXT } else { TITLE_TEXT_DIM };
+        let col = |h| if focused || hover == Some(h) { TITLE_TEXT } else { TITLE_TEXT_DIM };
         for i in 4..cb.w - 4 {
-            c.fill(Rect::new(cb.x + i, cb.y + i, 2, 1), col);
-            c.fill(Rect::new(cb.x + cb.w - 2 - i, cb.y + i, 2, 1), col);
+            c.fill(Rect::new(cb.x + i, cb.y + i, 2, 1), col(Hit::Close));
+            c.fill(Rect::new(cb.x + cb.w - 2 - i, cb.y + i, 2, 1), col(Hit::Close));
+        }
+        // Maximise: a square with a thick top; restore: two overlapping ones.
+        let box_ = |c: &mut Canvas, r: Rect, fill_bg: bool| {
+            if fill_bg { c.fill(r, if hover == Some(Hit::Max) { BUTTON_HOVER } else if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED }); }
+            c.outline(r, col(Hit::Max));
+            c.fill(Rect::new(r.x, r.y + 1, r.w, 1), col(Hit::Max));
+        };
+        if maximized {
+            box_(&mut c, Rect::new(mb.x + 7, mb.y + 4, 8, 8), false);
+            box_(&mut c, Rect::new(mb.x + 4, mb.y + 7, 8, 8), true);
+        } else {
+            box_(&mut c, Rect::new(mb.x + 4, mb.y + 4, mb.w - 8, mb.h - 8), false);
         }
         self.mark(tb);
     }
@@ -253,8 +326,8 @@ struct Client { sock: Socket, name: String, dead: bool }
 enum Drag {
     /// Moving window (client, id); the pointer's offset from its content origin.
     Move { key: (usize, u32), dx: i32, dy: i32 },
-    /// The close button was pressed; it closes if released over it.
-    Close { key: (usize, u32) },
+    /// A title bar button (Close, Max) was pressed; it acts if released over it.
+    Button { key: (usize, u32), hit: Hit },
     /// Pointer events go to this window until every button is up.
     Grab { key: (usize, u32) },
     /// Resizing by `edges` from where the pointer and the content were at the press.
@@ -263,7 +336,7 @@ enum Drag {
 
 impl Drag {
     fn key(&self) -> (usize, u32) {
-        match *self { Drag::Move { key, .. } | Drag::Close { key } | Drag::Grab { key } | Drag::Resize { key, .. } => key }
+        match *self { Drag::Move { key, .. } | Drag::Button { key, .. } | Drag::Grab { key } | Drag::Resize { key, .. } => key }
     }
 }
 
@@ -298,7 +371,12 @@ pub struct Comp {
     /// The window under the pointer that last got a motion event.
     hover: Option<(usize, u32)>,
     focus: Option<(usize, u32)>,
-    close_hover: Option<(usize, u32)>,
+    /// The title bar button the pointer is over.
+    btn_hover: Option<((usize, u32), Hit)>,
+    /// The last left press on a title bar (for double clicks).
+    title_click: Option<((usize, u32), std::time::Instant)>,
+    /// Whether the taskbar was on screen at the last `sync_panel`.
+    panel_was_shown: bool,
     mods: Mods,
     placed: i32,
     /// The clipboard text (`SetClipboard`/`GetClipboard`).
@@ -364,7 +442,7 @@ impl Comp {
             width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
             shape: CursorShape::Arrow, statics_dirty: true, next_layer: FIRST_WINDOW_LAYER,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
-            close_hover: None, mods: Mods::default(), placed: 0, clipboard: Vec::new(), quit: false, new_terminal: false,
+            btn_hover: None, title_click: None, panel_was_shown: true, mods: Mods::default(), placed: 0, clipboard: Vec::new(), quit: false, new_terminal: false,
             panel: Panel::new(width, height, PANEL_LAYER, MENU_LAYER), launch: Vec::new(),
         };
         c.refresh_panel();
@@ -441,12 +519,14 @@ impl Comp {
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => self.remove_client(key),
         }
+        self.sync_panel();
     }
 
     /// Clients whose sends failed are dropped here (not in the middle of input routing).
     pub fn reap_dead(&mut self) {
         let dead: Vec<usize> = self.clients.iter().enumerate().filter(|(_, c)| c.as_ref().is_some_and(|c| c.dead)).map(|(i, _)| i).collect();
         for k in dead { self.remove_client(k); }
+        self.sync_panel();
     }
 
     fn remove_client(&mut self, key: usize) {
@@ -476,7 +556,7 @@ impl Comp {
                 self.next_layer += 1;
                 let mut w = Window::new(client, id, layer, title, x, y, width as i32, height as i32);
                 w.alloc();
-                w.decorate(false, false);
+                w.decorate(false, None);
                 self.windows.push(w);
             }
             Request::SetTitle { id, title } => {
@@ -506,7 +586,7 @@ impl Comp {
                 }
                 let win = &mut self.windows[i];
                 let b = win.buffer.as_ref().unwrap();
-                let (fw, ox, oy) = (win.frame().w as usize, BORDER, BORDER + TITLE);
+                let (fw, ox, oy) = (win.frame().w as usize, win.border(), win.border() + win.title_h());
                 for row in r.y..r.bottom() {
                     let src = &b.row(row)[r.x as usize..r.right() as usize];
                     let d = (row + oy) as usize * fw + (r.x + ox) as usize;
@@ -542,6 +622,20 @@ impl Comp {
                     if !c.dead && c.sock.send_event_fds(&e, &fds).is_err() { c.dead = true; }
                 }
             }
+            Request::SetMode { id, mode } => {
+                let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
+                match mode {
+                    proto::MODE_NORMAL => {
+                        // Out of fullscreen goes back to what it was before (maximised, say).
+                        let m = if self.windows[i].mode == Mode::Fullscreen { self.windows[i].before_full } else { Mode::Normal };
+                        self.set_mode(i, m);
+                    }
+                    proto::MODE_MAXIMIZED => self.set_mode(i, Mode::Maximized),
+                    proto::MODE_FULLSCREEN => self.set_mode(i, Mode::Fullscreen),
+                    proto::MODE_MINIMIZED => if self.windows[i].mapped { self.minimize(i) },
+                    _ => return Err(inval("unknown window mode")),
+                }
+            }
         }
         Ok(())
     }
@@ -551,7 +645,7 @@ impl Comp {
         let w = self.windows.remove(i);
         if w.shown() { self.damage(w.frame()); }
         if self.hover == Some(key) { self.hover = None; }
-        if self.close_hover == Some(key) { self.close_hover = None; }
+        if self.btn_hover.is_some_and(|(k, _)| k == key) { self.btn_hover = None; }
         if self.drag.is_some_and(|d| d.key() == key) { self.drag = None; self.update_cursor(); }
         if self.focus == Some(key) {
             self.focus = None;
@@ -582,18 +676,71 @@ impl Comp {
 
     /// Ask the client of window i for the size the resize wants, unless a Configure is
     /// still unanswered or it already has that size.
+    /// A new state (mode) goes out even with the size unchanged; nothing waits for a
+    /// buffer then.
     fn send_configure(&mut self, i: usize) {
         let w = &mut self.windows[i];
-        let Some(want) = w.want else { return };
         if w.configured.is_some() { return; }
         let current = w.buffer.as_ref().map(|b| (b.width, b.height)).unwrap_or((w.w, w.h));
-        if want == current { return; }
-        w.configured = Some(want);
+        let want = w.want.unwrap_or(current);
+        let state = w.state();
+        if want == current {
+            w.want = None;
+            if state == w.state_sent { return; }
+        } else {
+            w.configured = Some(want);
+        }
+        w.state_sent = state;
         let (c, id) = (w.client, w.id);
-        self.send(c, Event::Configure { id, width: want.0 as u32, height: want.1 as u32 });
+        self.send(c, Event::Configure { id, width: want.0 as u32, height: want.1 as u32, state });
+    }
+
+    /// Put window i in `mode`: it moves (and loses or gets its decorations) now, and
+    /// the client is asked for the size that goes with it.
+    fn set_mode(&mut self, i: usize, mode: Mode) {
+        let old = self.windows[i].mode;
+        if old == mode { return; }
+        let key = (self.windows[i].client, self.windows[i].id);
+        if old == Mode::Normal { self.windows[i].normal = self.windows[i].content(); }
+        if mode == Mode::Fullscreen { self.windows[i].before_full = old; }
+        let target = match mode {
+            Mode::Normal => self.windows[i].normal,
+            Mode::Maximized => Rect::new(BORDER, TITLE + BORDER, self.width - 2 * BORDER, self.work_h() - TITLE - 2 * BORDER),
+            Mode::Fullscreen => self.screen(),
+        };
+        if self.drag.is_some_and(|d| d.key() == key) { self.drag = None; }
+        let old_frame = self.windows[i].frame();
+        let w = &mut self.windows[i];
+        w.mode = mode;
+        (w.x, w.y) = (target.x, target.y);
+        (w.anchor_right, w.anchor_bottom) = (None, None);
+        w.alloc();
+        w.refill();
+        w.want = Some((target.w.clamp(MIN_W, MAX_SIZE as i32), target.h.clamp(MIN_H, MAX_SIZE as i32)));
+        self.redecorate(i);
+        if self.windows[i].shown() {
+            self.damage(old_frame);
+            let f = self.windows[i].frame();
+            self.damage(f);
+        }
+        self.send_configure(i);
+        if self.windows[i].mapped {
+            self.restore(i); // on top, focused
+        }
+        self.update_hover();
+    }
+
+    fn toggle_mode(&mut self, i: usize, mode: Mode) {
+        let m = match (self.windows[i].mode, mode) {
+            (Mode::Fullscreen, Mode::Fullscreen) => self.windows[i].before_full,
+            (a, b) if a == b => Mode::Normal,
+            _ => mode,
+        };
+        self.set_mode(i, m);
     }
 
     fn start_resize(&mut self, i: usize, edges: u8) {
+        if self.windows[i].mode != Mode::Normal { return; }
         let w = &mut self.windows[i];
         let key = (w.client, w.id);
         w.anchor_right = (edges & LEFT != 0).then(|| w.x + w.w);
@@ -682,6 +829,29 @@ impl Comp {
 
     // ---------- taskbar ----------
 
+    /// The taskbar is on screen unless a fullscreen window is on top (an open launcher
+    /// menu brings it back).
+    fn panel_shown(&self) -> bool {
+        self.panel.menu_open() || !self.windows.iter().rev().find(|w| w.shown()).is_some_and(|w| w.mode == Mode::Fullscreen)
+    }
+
+    /// What of the taskbar or its menu is at (x, y), if it is on screen.
+    fn panel_hit(&self, x: i32, y: i32) -> Option<Item> {
+        let item = self.panel.hit(x, y);
+        if self.panel_shown() || matches!(item, Some(Item::Menu | Item::Entry(_))) { item } else { None }
+    }
+
+    /// The taskbar came or went: damage where it is.
+    fn sync_panel(&mut self) {
+        let shown = self.panel_shown();
+        if shown != self.panel_was_shown {
+            self.panel_was_shown = shown;
+            let r = self.panel.bar.rect;
+            self.damage(r);
+            self.update_hover();
+        }
+    }
+
     /// Redraw the taskbar for the windows (in the order they were made), focus and hover.
     fn refresh_panel(&mut self) {
         let mut ws: Vec<&Window> = self.windows.iter().filter(|w| w.mapped).collect();
@@ -743,7 +913,8 @@ impl Comp {
     /// Redraw window i's title bar for the current focus and hover.
     fn redecorate(&mut self, i: usize) {
         let key = (self.windows[i].client, self.windows[i].id);
-        let (focused, hover) = (self.focus == Some(key), self.close_hover == Some(key));
+        let focused = self.focus == Some(key);
+        let hover = self.btn_hover.filter(|(k, _)| *k == key).map(|(_, h)| h);
         self.windows[i].decorate(focused, hover);
         let r = self.windows[i].title_bar();
         if self.windows[i].shown() { self.damage(r); }
@@ -752,7 +923,7 @@ impl Comp {
     /// The topmost window on screen whose frame (or resize grip) is under (x, y), and
     /// what of it; none where the taskbar or its menu is.
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, Hit)> {
-        if self.panel.hit(x, y).is_some() { return None; }
+        if self.panel_hit(x, y).is_some() { return None; }
         self.windows.iter().enumerate().rev().filter(|(_, w)| w.shown()).find_map(|(i, w)| w.hit(x, y).map(|h| (i, h)))
     }
 
@@ -783,6 +954,7 @@ impl Comp {
             Input::Key { code, value } => self.key(code, value),
             Input::Quit => self.quit = true,
         }
+        self.sync_panel();
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) {
@@ -817,17 +989,17 @@ impl Comp {
     fn update_hover(&mut self) {
         let (x, y) = (self.cx, self.cy);
         self.update_cursor();
-        let item = if self.drag.is_none() { self.panel.hit(x, y) } else { None };
+        let item = if self.drag.is_none() { self.panel_hit(x, y) } else { None };
         if item != self.panel.hover {
             self.panel.hover = item;
             self.refresh_panel();
             if let Some(r) = self.panel.draw_menu() { self.damage(r); }
         }
         let under = self.window_at(x, y);
-        let close = under.filter(|&(_, h)| h == Hit::Close).map(|(i, _)| (self.windows[i].client, self.windows[i].id));
-        if close != self.close_hover {
-            let old = std::mem::replace(&mut self.close_hover, close);
-            for k in [old, close].into_iter().flatten() {
+        let btn = under.filter(|&(_, h)| matches!(h, Hit::Close | Hit::Max)).map(|(i, h)| ((self.windows[i].client, self.windows[i].id), h));
+        if btn != self.btn_hover {
+            let old = std::mem::replace(&mut self.btn_hover, btn);
+            for (k, _) in [old, btn].into_iter().flatten() {
                 if let Some(i) = self.win(k) { self.redecorate(i); }
             }
         }
@@ -853,7 +1025,7 @@ impl Comp {
         if pressed { self.buttons |= bit } else { self.buttons &= !bit }
         if pressed {
             if self.drag.is_none() {
-                let item = self.panel.hit(self.cx, self.cy);
+                let item = self.panel_hit(self.cx, self.cy);
                 if !matches!(item, Some(Item::Menu | Item::Entry(_) | Item::Launcher)) { self.close_menu(); }
                 if let Some(item) = item {
                     if code == proto::BTN_LEFT { self.panel_click(item); }
@@ -868,8 +1040,9 @@ impl Comp {
                 self.set_focus(Some(key));
                 let w = &self.windows[i];
                 let alt = self.mods.bits() & proto::MOD_ALT != 0;
+                let normal = w.mode == Mode::Normal;
                 if alt && code == proto::BTN_LEFT {
-                    self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y });
+                    if normal { self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y }); }
                 } else if alt && code == proto::BTN_RIGHT {
                     // The nearest corner follows the pointer.
                     let c = w.content();
@@ -877,8 +1050,19 @@ impl Comp {
                     self.start_resize(i, edges);
                 } else {
                     match hit {
-                        Hit::Close => self.drag = Some(Drag::Close { key }),
-                        Hit::Title => self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y }),
+                        Hit::Close | Hit::Max => self.drag = Some(Drag::Button { key, hit }),
+                        Hit::Title if code == proto::BTN_LEFT => {
+                            let now = std::time::Instant::now();
+                            let double = self.title_click.is_some_and(|(k, t)| k == key && now.duration_since(t) < DOUBLE_CLICK);
+                            if double {
+                                self.title_click = None;
+                                self.toggle_mode(i, Mode::Maximized);
+                            } else {
+                                self.title_click = Some((key, now));
+                                if normal { self.drag = Some(Drag::Move { key, dx: self.cx - w.x, dy: self.cy - w.y }); }
+                            }
+                        }
+                        Hit::Title => {}
                         Hit::Resize(edges) => self.start_resize(i, edges),
                         Hit::Content => {
                             self.drag = Some(Drag::Grab { key });
@@ -895,11 +1079,16 @@ impl Comp {
                 self.send(key.0, Event::PointerButton { id: key.1, button: code, pressed: false });
                 if self.buttons == 0 { self.drag = None; self.update_hover(); }
             }
-            Some(Drag::Close { key }) if self.buttons == 0 => {
+            Some(Drag::Button { key, hit }) if self.buttons == 0 => {
                 self.drag = None;
-                if self.win(key).is_some_and(|i| self.windows[i].close_button().contains(self.cx, self.cy)) {
-                    self.send(key.0, Event::CloseRequest { id: key.1 });
+                let Some(i) = self.win(key) else { return };
+                if self.windows[i].hit(self.cx, self.cy) == Some(hit) {
+                    match hit {
+                        Hit::Close => self.send(key.0, Event::CloseRequest { id: key.1 }),
+                        _ => self.toggle_mode(i, Mode::Maximized),
+                    }
                 }
+                self.update_hover();
             }
             Some(Drag::Move { .. }) if self.buttons == 0 => { self.drag = None; self.update_hover(); }
             Some(Drag::Resize { key, .. }) if self.buttons == 0 => {
@@ -932,6 +1121,13 @@ impl Comp {
             }
             if code == keymap::KEY_ESC && self.panel.menu_open() {
                 if value == 1 { self.close_menu(); }
+                return;
+            }
+            if alt && (code == keymap::KEY_F10 || code == keymap::KEY_F11) {
+                if value == 1 {
+                    let mode = if code == keymap::KEY_F10 { Mode::Maximized } else { Mode::Fullscreen };
+                    if let Some(i) = self.focus.and_then(|k| self.win(k)) { self.toggle_mode(i, mode); }
+                }
                 return;
             }
             if alt && code == keymap::KEY_F4 && value == 1 {
@@ -969,7 +1165,7 @@ impl Comp {
                     let f = win.frame();
                     if win.shown() && !f.intersect(r).is_empty() { c.blit(f.x, f.y, &win.surface, f.w, f.h, f.w as usize); }
                 }
-                for s in std::iter::once(&self.panel.bar).chain(self.panel.menu.as_ref()) {
+                for s in self.panel_shown().then_some(&self.panel.bar).into_iter().chain(self.panel.menu.as_ref()) {
                     let f = s.rect;
                     if !f.intersect(r).is_empty() { c.blit(f.x, f.y, &s.px, f.w, f.h, f.w as usize); }
                 }
@@ -1001,7 +1197,7 @@ impl Comp {
             let f = w.frame();
             layers.push(Layer { id: w.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &w.surface, dirty: w.dirty.clone(), opaque: true });
         }
-        for s in std::iter::once(&self.panel.bar).chain(self.panel.menu.as_ref()) {
+        for s in self.panel_shown().then_some(&self.panel.bar).into_iter().chain(self.panel.menu.as_ref()) {
             let f = s.rect;
             layers.push(Layer { id: s.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &s.px, dirty: s.dirty.clone(), opaque: true });
         }
@@ -1068,11 +1264,11 @@ impl Comp {
     pub fn test_paint(&mut self, id: u32, r: Rect, f: impl Fn(i32, i32) -> u32) {
         let i = self.win((usize::MAX, id)).unwrap();
         let win = &mut self.windows[i];
-        let fw = win.frame().w;
+        let (fw, ox, oy) = (win.frame().w, win.border(), win.border() + win.title_h());
         for y in r.y..r.bottom() {
-            for x in r.x..r.right() { win.surface[((y + BORDER + TITLE) * fw + x + BORDER) as usize] = f(x, y); }
+            for x in r.x..r.right() { win.surface[((y + oy) * fw + x + ox) as usize] = f(x, y); }
         }
-        win.mark(r.offset(BORDER, BORDER + TITLE));
+        win.mark(r.offset(ox, oy));
         let sr = r.offset(win.x, win.y);
         self.damage(sr);
     }
@@ -1310,9 +1506,110 @@ mod tests {
         c.input(Input::Button { code: proto::BTN_RIGHT, pressed: false });
         c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
         let ev = f.events();
-        assert!(ev.contains(&Event::Configure { id: 1, width: 240, height: 120 }), "{:?}", ev);
+        assert!(ev.contains(&Event::Configure { id: 1, width: 240, height: 120, state: 0 }), "{:?}", ev);
         // The client never saw the button: it was the compositor's.
         assert!(!ev.iter().any(|e| matches!(e, Event::PointerButton { .. })), "{:?}", ev);
+    }
+
+    fn states(f: &Fake) -> Vec<(u32, u32, u32)> {
+        f.events().into_iter().filter_map(|e| match e { Event::Configure { width, height, state, .. } => Some((width, height, state)), _ => None }).collect()
+    }
+
+    #[test]
+    fn fullscreen_and_maximise() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        f.req(&mut c, Request::CreateWindow { id: 1, width: 200, height: 100, title: "t".into() }, &[]);
+        f.attach_commit(&mut c, 1, 200, 100);
+        f.events();
+        let r0 = content(&c, 1);
+        let shot = |c: &mut Comp| c.cpu_frame().to_vec();
+
+        // Fullscreen: moved to the corner, undecorated, at once; the client is asked
+        // for the screen; the taskbar goes.
+        f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_FULLSCREEN }, &[]);
+        assert_eq!(states(&f), vec![(800, 600, proto::STATE_FULLSCREEN)]);
+        assert_eq!(c.windows[0].frame(), Rect::new(0, 0, 200, 100));
+        f.attach_commit(&mut c, 1, 800, 600);
+        assert_eq!(c.windows[0].frame(), c.screen());
+        assert!(!c.panel_shown());
+        assert!(!c.scene().layers.iter().any(|l| l.id == PANEL_LAYER));
+        assert!(shot(&mut c)[599 * 800 + 400] == 0x123456, "the window covers the taskbar");
+        // A click where the taskbar was goes to the window.
+        assert_eq!(c.window_at(400, 590).map(|(_, h)| h), Some(Hit::Content));
+
+        // Back to normal: the old place and size, the taskbar back.
+        f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_NORMAL }, &[]);
+        assert_eq!(states(&f), vec![(200, 100, 0)]);
+        f.attach_commit(&mut c, 1, 200, 100);
+        assert_eq!(content(&c, 1), r0);
+        assert!(c.panel_shown());
+        assert!(c.scene().layers.iter().any(|l| l.id == PANEL_LAYER));
+
+        // The maximise button: the screen above the taskbar, title bar kept.
+        let mb = c.windows[0].max_button();
+        click(&mut c, mb);
+        let max = Rect::new(BORDER, TITLE + BORDER, 800 - 2 * BORDER, 600 - PANEL_H - TITLE - 2 * BORDER);
+        assert_eq!(states(&f), vec![(max.w as u32, max.h as u32, proto::STATE_MAXIMIZED)]);
+        f.attach_commit(&mut c, 1, max.w as u32, max.h as u32);
+        assert_eq!(content(&c, 1), max);
+        assert_eq!(c.windows[0].frame().y, 0);
+        // Its edges don't resize, its title bar doesn't move it.
+        let fr = c.windows[0].frame();
+        c.input(Input::MoveTo { x: fr.right() - 1, y: 300 });
+        assert_eq!(c.shape, CursorShape::Arrow);
+        c.input(Input::MoveTo { x: 100, y: 10 });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
+        c.input(Input::MoveTo { x: 300, y: 200 });
+        c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
+        assert_eq!(content(&c, 1), max);
+        // Fullscreen from maximised and out again: maximised.
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_F11, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_F11, value: 0 });
+        assert_eq!(states(&f), vec![(800, 600, proto::STATE_FULLSCREEN)]);
+        f.attach_commit(&mut c, 1, 800, 600);
+        c.input(Input::Key { code: keymap::KEY_F11, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_F11, value: 0 });
+        assert_eq!(states(&f), vec![(max.w as u32, max.h as u32, proto::STATE_MAXIMIZED)]);
+        f.attach_commit(&mut c, 1, max.w as u32, max.h as u32);
+        // Alt+F10: back to normal, where it was.
+        c.input(Input::Key { code: keymap::KEY_F10, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_F10, value: 0 });
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
+        assert_eq!(states(&f), vec![(200, 100, 0)]);
+        f.attach_commit(&mut c, 1, 200, 100);
+        assert_eq!(content(&c, 1), r0);
+
+        // A double click on the title bar maximises.
+        let tb = c.windows[0].title_bar();
+        click(&mut c, Rect::new(tb.x + 10, tb.y + 5, 1, 1));
+        click(&mut c, Rect::new(tb.x + 10, tb.y + 5, 1, 1));
+        assert_eq!(states(&f), vec![(max.w as u32, max.h as u32, proto::STATE_MAXIMIZED)]);
+    }
+
+    #[test]
+    fn fullscreen_window_under_another_keeps_the_taskbar() {
+        let mut c = Comp::new(800, 600);
+        let f = Fake::new(&mut c);
+        for id in [1, 2] {
+            f.req(&mut c, Request::CreateWindow { id, width: 200, height: 100, title: "t".into() }, &[]);
+            f.attach_commit(&mut c, id, 200, 100);
+        }
+        f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_FULLSCREEN }, &[]);
+        f.attach_commit(&mut c, 1, 800, 600);
+        assert!(!c.panel_shown());
+        // Alt+Tab to the other window: the taskbar is back.
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_TAB, value: 1 });
+        c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
+        assert_eq!(top_shown(&c), Some(2));
+        assert!(c.panel_shown());
+        // The launcher menu shows over a fullscreen window.
+        f.req(&mut c, Request::SetMode { id: 2, mode: proto::MODE_MINIMIZED }, &[]);
+        assert!(!c.panel_shown());
+        c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 1 });
+        assert!(c.panel.menu_open() && c.panel_shown());
     }
 
     #[test]
