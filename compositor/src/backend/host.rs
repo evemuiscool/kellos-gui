@@ -91,7 +91,8 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => self.send(Input::MoveTo { x: position.x as i32, y: position.y as i32 }),
             WindowEvent::MouseInput { state, button, .. } => {
-                let code = match button { MouseButton::Left => proto::BTN_LEFT, MouseButton::Right => proto::BTN_RIGHT, MouseButton::Middle => proto::BTN_MIDDLE, _ => return };
+                let code = match button { MouseButton::Left => proto::BTN_LEFT, MouseButton::Right => proto::BTN_RIGHT, MouseButton::Middle => proto::BTN_MIDDLE,
+                    MouseButton::Back => proto::BTN_SIDE, MouseButton::Forward => proto::BTN_EXTRA, _ => return };
                 self.send(Input::Button { code, pressed: state == ElementState::Pressed });
             }
             WindowEvent::MouseWheel { delta, .. } => {

@@ -60,6 +60,9 @@ pub const STATE_FULLSCREEN: u32 = 2;
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
+/// Back and forward (mouse buttons 4 and 5).
+pub const BTN_SIDE: u32 = 0x113;
+pub const BTN_EXTRA: u32 = 0x114;
 
 /// Evdev key codes clients commonly test for (`Event::Key::code`).
 pub mod keys {
