@@ -25,6 +25,8 @@ pub const UNDERLINE: u8 = 8;
 pub const REVERSE: u8 = 16;
 pub const INVISIBLE: u8 = 32;
 pub const STRIKE: u8 = 64;
+/// On a row's last cell: the text went on to the next row (autowrap), so a copy joins them.
+pub const WRAPPED: u8 = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
@@ -67,6 +69,9 @@ pub struct Term {
     /// The main screen while the alternate one is up.
     main: Option<Vec<Row>>,
     pub scrollback: VecDeque<Row>,
+    /// Rows ever pushed to the scrollback (less those taken back): gives each line a
+    /// number that stays put as the screen scrolls (`line`).
+    pub pushed: u64,
     /// Cursor; `x` may equal `cols` after writing the last column (wrap pending).
     pub x: usize,
     pub y: usize,
@@ -106,18 +111,20 @@ pub struct Term {
     pub title: Option<String>,
     /// Rung (BEL) since last asked.
     pub bell: bool,
+    /// Text the program put on the clipboard (OSC 52), not yet taken.
+    pub clipboard: Option<String>,
 }
 
 impl Term {
     pub fn new(cols: usize, rows: usize) -> Term {
         let (cols, rows) = (cols.max(1), rows.max(1));
         let mut t = Term {
-            cols, rows, grid: vec![vec![Cell::default(); cols]; rows], main: None, scrollback: VecDeque::new(),
+            cols, rows, grid: vec![vec![Cell::default(); cols]; rows], main: None, scrollback: VecDeque::new(), pushed: 0,
             x: 0, y: 0, pen: Cell::default(), saved: Saved::default(), saved_alt: Saved::default(), top: 0, bottom: rows - 1,
             tabs: Vec::new(), autowrap: true, cursor_visible: true, app_cursor: false, app_keypad: false,
             bracketed_paste: false, insert: false, origin: false, line_drawing: false, g: [false; 2], shift_out: false,
             state: State::Ground, params: Vec::new(), param_open: false, private: 0, inter: 0, osc: Vec::new(),
-            utf8: Vec::new(), utf8_need: 0, last_char: ' ', dirty: vec![true; rows], replies: Vec::new(), title: None, bell: false,
+            utf8: Vec::new(), utf8_need: 0, last_char: ' ', dirty: vec![true; rows], replies: Vec::new(), title: None, bell: false, clipboard: None,
         };
         t.reset_tabs();
         t
@@ -168,6 +175,7 @@ impl Term {
             if self.main.is_none() {
                 while add > 0 {
                     let Some(r) = self.scrollback.pop_back() else { break };
+                    self.pushed -= 1;
                     self.grid.insert(0, r);
                     self.y += 1;
                     add -= 1;
@@ -194,6 +202,15 @@ impl Term {
     fn push_scrollback(&mut self, r: Row) {
         if self.scrollback.len() >= SCROLLBACK { self.scrollback.pop_front(); }
         self.scrollback.push_back(r);
+        self.pushed += 1;
+    }
+
+    /// Line `n` (numbered as `pushed` counts: screen row y is `pushed + y`), if still kept.
+    pub fn line(&self, n: u64) -> Option<&Row> {
+        if n >= self.pushed { return self.grid.get((n - self.pushed) as usize); }
+        let back = (self.pushed - n) as usize;
+        if back > self.scrollback.len() { return None; }
+        self.scrollback.get(self.scrollback.len() - back)
     }
 
     // ---------- scrolling ----------
@@ -235,6 +252,8 @@ impl Term {
         if self.line_drawing { c = line_drawing(c); }
         if self.x >= self.cols {
             if self.autowrap {
+                let y = self.y;
+                self.grid[y][self.cols - 1].flags |= WRAPPED;
                 self.x = 0;
                 self.linefeed();
             } else {
@@ -290,7 +309,7 @@ impl Term {
             State::Osc => match b {
                 0x07 => { self.osc_done(); self.state = State::Ground; }
                 0x1b => self.state = State::OscEsc,
-                _ => if self.osc.len() < 4096 { self.osc.push(b) },
+                _ => if self.osc.len() < 1 << 20 { self.osc.push(b) },
             },
             State::OscEsc => {
                 if b == b'\\' { self.osc_done(); }
@@ -374,9 +393,10 @@ impl Term {
 
     fn reset(&mut self) {
         let (c, r) = (self.cols, self.rows);
-        let sb = std::mem::take(&mut self.scrollback);
+        let (sb, pushed) = (std::mem::take(&mut self.scrollback), self.pushed);
         *self = Term::new(c, r);
         self.scrollback = sb;
+        self.pushed = pushed;
     }
 
     fn save_cursor(&mut self) {
@@ -397,6 +417,12 @@ impl Term {
         let s = String::from_utf8_lossy(&self.osc).into_owned();
         if let Some((n, text)) = s.split_once(';') {
             if n == "0" || n == "2" { self.title = Some(text.to_string()); }
+            // OSC 52 ; targets ; base64: set the clipboard ("?" asks for it: not answered).
+            if n == "52" {
+                if let Some((_, data)) = text.split_once(';') {
+                    if let Some(t) = base64(data).and_then(|b| String::from_utf8(b).ok()) { self.clipboard = Some(t); }
+                }
+            }
         }
     }
 
@@ -670,6 +696,27 @@ fn line_drawing(c: char) -> char {
 }
 
 /// The xterm 256-colour palette, the first 16 our theme.
+/// Decode standard base64 (padding and whitespace optional); None if it isn't.
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 { bits -= 8; out.push((acc >> bits) as u8); }
+    }
+    Some(out)
+}
+
 pub fn palette(i: u8) -> u32 {
     const ANSI: [u32; 16] = [
         0x3B4252, 0xBF616A, 0xA3BE8C, 0xEBCB8B, 0x81A1C1, 0xB48EAD, 0x88C0D0, 0xE5E9F0,
@@ -806,5 +853,27 @@ mod tests {
         assert_eq!(t.text(0), "1");
         assert_eq!(t.y, 3);
         assert_eq!(t.view_row(0, 0)[0].ch, '1');
+    }
+
+    #[test]
+    fn osc52_sets_clipboard() {
+        let mut t = Term::new(10, 3);
+        t.feed(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        assert_eq!(t.clipboard.take().as_deref(), Some("hello world"));
+        t.feed(b"\x1b]52;c;?\x1b\\");
+        assert_eq!(t.clipboard, None);
+    }
+
+    #[test]
+    fn lines_keep_their_numbers() {
+        let mut t = Term::new(4, 2);
+        t.feed(b"a\r\nb\r\nc\r\nd");
+        assert_eq!(t.pushed, 2);
+        assert_eq!(t.line(0).unwrap()[0].ch, 'a');
+        assert_eq!(t.line(3).unwrap()[0].ch, 'd');
+        assert!(t.line(4).is_none());
+        t.resize(4, 4); // grows back from the scrollback
+        assert_eq!(t.pushed, 0);
+        assert_eq!(t.line(0).unwrap()[0].ch, 'a');
     }
 }

@@ -11,7 +11,8 @@ client/      what apps use: Connection, Window, events, clipboard; ui.rs: button
              text fields, LineEdit (cursor, selection)
 compositor/  the display server: windows, decorations, focus, pointer, keyboard
 apps/demo/   the first app
-apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+PgUp/scrollbar)
+apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+PgUp/scrollbar,
+             copy/paste)
 apps/edit/   text editor: undo/redo, clipboard, find, go to line, mouse selection
 apps/files/  file manager: sortable list, rename/delete/new folder, copy/move, opens files in edit
 wayland/     wlbridge: a Wayland server whose toplevels become native windows (GTK apps, Firefox)
@@ -88,6 +89,8 @@ Firefox works too).
 - Interactive resizing (edges, corners, Alt+right drag; Configure, one in flight) ✅
 - Maximise and fullscreen (also xdg_toplevel set_maximized/set_fullscreen) ✅
 - Clipboard (text, any size, via memfd) ✅
+- Terminal copy/paste: mouse selection (word/URL, line), Ctrl+Shift+C/V, middle
+  button, wrapped lines joined, bracketed paste, OSC 52 ✅
 - Taskbar: launcher menu, Restart / Shut Down (on kellos) ✅
 - Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
   data device): GTK 3/4 apps and Firefox on the host ✅, on kellos ✅

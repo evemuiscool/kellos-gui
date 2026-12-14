@@ -6,6 +6,12 @@
 //! (drag its thumb, or click above or below it for a page); typing goes back to the bottom.
 //! Resizing the window resizes the terminal (the program gets SIGWINCH). The window
 //! closes when the program exits.
+//!
+//! Copy and paste: drag to select (double click: a word or URL, triple click: a line;
+//! Shift+click extends). Ctrl+Shift+C copies, as does Ctrl+C while there is a selection;
+//! Ctrl+Shift+V, Shift+Insert or the middle button pastes. The right button copies the
+//! selection, or pastes if there is none. Lines the terminal wrapped are joined when
+//! copied, so a long URL comes out whole. Programs can set the clipboard with OSC 52.
 mod pty;
 mod vt;
 
@@ -23,6 +29,21 @@ const SB_W: i32 = 10;
 const SB_TRACK: Color = rgb(0x24, 0x29, 0x33);
 const SB_THUMB: Color = rgb(0x4C, 0x56, 0x6A);
 const SB_THUMB_ACTIVE: Color = rgb(0x6C, 0x78, 0x90);
+/// Selected text's background.
+const SEL_BG: Color = rgb(0x43, 0x4C, 0x5E);
+/// Clicks closer together than this make a double / triple click.
+const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A cell: (line as `Term::line` numbers it, column).
+type Pos = (u64, usize);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unit { Char, Word, Line }
+
+/// The selection: from `anchor` to `head`, both cells included, whole words or lines
+/// as `unit` says.
+#[derive(Clone, Copy, PartialEq)]
+struct Sel { anchor: Pos, head: Pos, unit: Unit }
 
 fn cell_size() -> (i32, i32) { let f = gfx::font(); (f.width, f.height) }
 
@@ -63,6 +84,14 @@ struct App {
     /// Dragging the thumb: where in it the pointer grabbed it.
     sb_drag: Option<i32>,
     pointer: (i32, i32),
+    /// Where the left button went down (a drag from there selects).
+    drag_anchor: Pos,
+    sel: Option<Sel>,
+    /// The left button is down, selecting.
+    selecting: bool,
+    /// The last left click: when, where, and how many in a row (1..=3).
+    last_click: Option<(std::time::Instant, Pos, u32)>,
+    shift: bool,
 }
 
 impl App {
@@ -103,6 +132,8 @@ impl App {
         let font = gfx::font();
         let rows = self.term.rows;
         let all = self.dirty.iter().all(|&d| d);
+        let span = self.sel_span();
+        let (pushed, back) = (self.term.pushed, self.back as u64);
         let mut c = self.win.canvas();
         if all {
             // Including the padding and what is left over past the last cell.
@@ -114,10 +145,12 @@ impl App {
             self.dirty[y] = false;
             let py = PAD + y as i32 * chh;
             let row = self.term.view_row(y, self.back);
+            let line = (pushed + y as u64).saturating_sub(back);
             for (x, cell) in row.iter().enumerate() {
                 let px = PAD + x as i32 * cw;
                 let is_cursor = cur == Some((x, y));
-                draw_cell(&mut c, font, px, py, cell, is_cursor, self.focused);
+                let selected = span.is_some_and(|(a, b)| a <= (line, x) && (line, x) <= b);
+                draw_cell(&mut c, font, px, py, cell, is_cursor, self.focused, selected);
             }
             let r = Rect::new(0, py, w, chh);
             damage = Some(damage.map_or(r, |d| d.union(&r)));
@@ -142,28 +175,195 @@ impl App {
         if b != self.back { self.back = b; self.dirty.iter_mut().for_each(|d| *d = true); }
     }
 
-    fn key(&mut self, code: u32, mods: u32, text: &str) -> std::io::Result<()> {
+    fn key(&mut self, conn: &mut Connection, code: u32, mods: u32, text: &str) -> std::io::Result<()> {
         let shift = mods & MOD_SHIFT != 0;
+        let ctrl = mods & MOD_CTRL != 0 && mods & MOD_ALT == 0;
         let page = self.term.rows as isize / 2;
         match code {
             KEY_PAGEUP if shift => { self.scroll_view(page); return Ok(()); }
             KEY_PAGEDOWN if shift => { self.scroll_view(-page); return Ok(()); }
+            KEY_C if ctrl && shift => { self.copy(conn)?; return Ok(()); }
+            // Ctrl+C copies while there is a selection, else interrupts as ever.
+            KEY_C if ctrl && self.sel.is_some() => { self.copy(conn)?; self.set_sel(None); return Ok(()); }
+            KEY_V if ctrl && shift => return self.paste(conn),
+            KEY_INSERT if shift && !ctrl => return self.paste(conn),
             _ => {}
         }
         let bytes = key_bytes(code, mods, text, self.term.app_cursor);
         if bytes.is_empty() { return Ok(()); }
+        self.set_sel(None);
         self.scroll_view(-(self.back as isize));
         self.pty.write(&bytes)
     }
+
+    // ---------- selection ----------
+
+    /// The line shown on view row `y`.
+    fn line_of(&self, y: usize) -> u64 { (self.term.pushed + y as u64).saturating_sub(self.back as u64) }
+
+    /// The cell under a point of the window (clamped to the grid).
+    fn cell_at(&self, (x, y): (i32, i32)) -> Pos {
+        let (cw, ch) = cell_size();
+        let col = ((x - PAD).max(0) / cw).min(self.term.cols as i32 - 1) as usize;
+        let row = ((y - PAD).max(0) / ch).min(self.term.rows as i32 - 1) as usize;
+        (self.line_of(row), col)
+    }
+
+    fn wraps(&self, l: u64) -> bool { wraps(&self.term, l) }
+
+    fn word_at(&self, p: Pos) -> (Pos, Pos) { word_at(&self.term, p) }
+
+    /// The selected cells, as (first, last), both included.
+    fn sel_span(&self) -> Option<(Pos, Pos)> {
+        let s = self.sel?;
+        let (a, b) = if s.anchor <= s.head { (s.anchor, s.head) } else { (s.head, s.anchor) };
+        let cols = self.term.cols;
+        Some(match s.unit {
+            Unit::Char => (a, b),
+            Unit::Word => (self.word_at(a).0, self.word_at(b).1),
+            Unit::Line => {
+                // Whole lines, with the rows they wrapped over.
+                let mut a = a.0;
+                while a > 0 && self.wraps(a - 1) { a -= 1; }
+                let mut b = b.0;
+                while self.wraps(b) && self.term.line(b + 1).is_some() { b += 1; }
+                ((a, 0), (b, cols - 1))
+            }
+        })
+    }
+
+    /// Change the selection, redrawing the rows it covered and covers.
+    fn set_sel(&mut self, sel: Option<Sel>) {
+        if sel == self.sel { return; }
+        let old = self.sel_span();
+        self.sel = sel;
+        let new = self.sel_span();
+        for (a, b) in [old, new].into_iter().flatten() {
+            for y in 0..self.term.rows {
+                let l = self.line_of(y);
+                if a.0 <= l && l <= b.0 { self.dirty[y] = true; }
+            }
+        }
+    }
+
+    fn sel_text(&self) -> String { self.sel_span().map_or_else(String::new, |(a, b)| text_between(&self.term, a, b)) }
+
+    fn copy(&self, conn: &Connection) -> std::io::Result<()> {
+        let t = self.sel_text();
+        if t.is_empty() { return Ok(()); }
+        conn.set_clipboard(&t)
+    }
+
+    fn paste(&mut self, conn: &mut Connection) -> std::io::Result<()> {
+        let t = conn.get_clipboard()?;
+        let bytes = paste_bytes(&t, self.term.bracketed_paste);
+        if bytes.is_empty() { return Ok(()); }
+        self.set_sel(None);
+        self.scroll_view(-(self.back as isize));
+        self.pty.write(&bytes)
+    }
+
+    /// The left button went down at the pointer.
+    fn press(&mut self) {
+        let p = self.cell_at(self.pointer);
+        let now = std::time::Instant::now();
+        let n = match self.last_click {
+            Some((t, q, n)) if now - t < MULTI_CLICK && q == p => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_click = Some((now, p, n));
+        self.selecting = true;
+        let sel = match n {
+            // Shift+click: stretch the selection there.
+            1 if self.shift => self.sel.map(|s| Sel { head: p, ..s }),
+            1 => None,
+            2 => Some(Sel { anchor: p, head: p, unit: Unit::Word }),
+            _ => Some(Sel { anchor: p, head: p, unit: Unit::Line }),
+        };
+        self.set_sel(sel);
+        self.drag_anchor = p;
+    }
+
+    /// The pointer moved with the left button down.
+    fn drag(&mut self) {
+        // Past the top or bottom: scroll that way.
+        let h = self.win.height();
+        if self.pointer.1 < 0 { self.scroll_view(1); } else if self.pointer.1 >= h { self.scroll_view(-1); }
+        let p = self.cell_at(self.pointer);
+        let sel = match self.sel {
+            Some(s) => Sel { head: p, ..s },
+            None if p != self.drag_anchor => Sel { anchor: self.drag_anchor, head: p, unit: Unit::Char },
+            None => return,
+        };
+        self.set_sel(Some(sel));
+    }
+
 }
 
-fn draw_cell(c: &mut gfx::Canvas, font: &gfx::Font, px: i32, py: i32, cell: &Cell, cursor: bool, focused: bool) {
+fn is_space(t: &Term, (l, x): Pos) -> bool { t.line(l).and_then(|r| r.get(x)).is_none_or(|c| c.ch == ' ') }
+
+/// Line `l` goes on into the next (the terminal wrapped it).
+fn wraps(t: &Term, l: u64) -> bool { t.line(l).and_then(|r| r.last()).is_some_and(|c| c.flags & vt::WRAPPED != 0) }
+
+/// The word (anything but blanks: a URL too, over wrapped lines) at `p`, as (start, end);
+/// on a blank, the run of blanks.
+fn word_at(t: &Term, p: Pos) -> (Pos, Pos) {
+    let cols = t.cols;
+    let space = is_space(t, p);
+    let same = |q: Pos| is_space(t, q) == space;
+    let (mut a, mut b) = (p, p);
+    loop {
+        let prev = if a.1 > 0 { (a.0, a.1 - 1) } else if a.0 > 0 && wraps(t, a.0 - 1) { (a.0 - 1, cols - 1) } else { break };
+        if !same(prev) { break; }
+        a = prev;
+    }
+    loop {
+        let next = if b.1 + 1 < cols { (b.0, b.1 + 1) } else if wraps(t, b.0) { (b.0 + 1, 0) } else { break };
+        if t.line(next.0).is_none() || !same(next) { break; }
+        b = next;
+    }
+    (a, b)
+}
+
+/// The text from cell `a` to cell `b` (both included). Rows the terminal wrapped are
+/// joined; others end in a newline, without their trailing blanks.
+fn text_between(t: &Term, a: Pos, b: Pos) -> String {
+    let mut out = String::new();
+    for l in a.0..=b.0 {
+        let Some(row) = t.line(l) else { continue };
+        let from = if l == a.0 { a.1 } else { 0 };
+        let to = if l == b.0 { b.1 + 1 } else { row.len() };
+        let text: String = row[from.min(row.len())..to.min(row.len())].iter().map(|c| c.ch).collect();
+        if l < b.0 && wraps(t, l) {
+            out.push_str(&text);
+        } else {
+            out.push_str(text.trim_end());
+            if l < b.0 { out.push('\n'); }
+        }
+    }
+    out
+}
+
+/// What a paste sends: newlines as Enter, and between the bracketed-paste marks if the
+/// program asked for them (with any end mark inside taken out, so the text can't end
+/// the paste early).
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let t = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed { return t.into_bytes(); }
+    let t = t.replace("\x1b[201~", "");
+    if t.is_empty() { return Vec::new(); }
+    format!("\x1b[200~{}\x1b[201~", t).into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(c: &mut gfx::Canvas, font: &gfx::Font, px: i32, py: i32, cell: &Cell, cursor: bool, focused: bool, selected: bool) {
     let (cw, ch) = (font.width, font.height);
     let bold = cell.flags & vt::BOLD != 0;
     let mut fg = color(cell.fg, FG, bold);
     let mut bg = color(cell.bg, BG, false);
     if cell.flags & vt::REVERSE != 0 { std::mem::swap(&mut fg, &mut bg); }
     if cell.flags & vt::DIM != 0 { fg = dim(fg); }
+    if selected { bg = SEL_BG; if fg == SEL_BG { fg = FG; } }
     if cursor && focused { fg = bg; bg = CURSOR; }
     let r = Rect::new(px, py, cw, ch);
     c.fill(r, bg);
@@ -186,6 +386,8 @@ const KEY_LEFTBRACE: u32 = 26;
 const KEY_RIGHTBRACE: u32 = 27;
 const KEY_ENTER: u32 = 28;
 const KEY_BACKSLASH: u32 = 43;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
 const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
 const KEY_2: u32 = 3;
@@ -281,7 +483,8 @@ fn main() -> std::io::Result<()> {
         Err(e) => { eprintln!("term: can't start {}: {}", argv[0], e); return Err(e); }
     };
     let mut app = App { win, term: Term::new(cols as usize, rows as usize), pty, back: 0, focused: false,
-        dirty: vec![true; rows as usize], drawn_cursor: None, drawn_sb: None, sb_drag: None, pointer: (0, 0) };
+        dirty: vec![true; rows as usize], drawn_cursor: None, drawn_sb: None, sb_drag: None, pointer: (0, 0),
+        drag_anchor: (0, 0), sel: None, selecting: false, last_click: None, shift: false };
     let mut buf = vec![0u8; 64 * 1024];
     let mut alive = true;
     loop {
@@ -310,6 +513,7 @@ fn main() -> std::io::Result<()> {
                     Err(_) => { alive = false; break; }
                 }
             }
+            if let Some(t) = app.term.clipboard.take() { conn.set_clipboard(&t)?; }
             if !app.term.replies.is_empty() {
                 let r = std::mem::take(&mut app.term.replies);
                 let _ = app.pty.write(&r);
@@ -333,9 +537,12 @@ fn main() -> std::io::Result<()> {
                     app.dirty = vec![true; r];
                     app.drawn_cursor = None;
                     app.drawn_sb = None;
+                    app.sel = None;
+                    app.selecting = false;
                     let _ = app.pty.resize(c as u16, r as u16);
                     continue;
                 }
+                if let Event::Key { mods, .. } = e { app.shift = mods & MOD_SHIFT != 0; }
                 match e {
                     Event::CloseRequest { .. } => {
                         // Hang up on the program (closing the master sends SIGHUP).
@@ -347,13 +554,19 @@ fn main() -> std::io::Result<()> {
                         if let Some((_, y)) = app.drawn_cursor { app.dirty[y] = true; }
                         app.drawn_cursor = None;
                     }
-                    Event::Key { code, value, mods, ref text, .. } if value != 0 => app.key(code, mods, text)?,
+                    Event::Key { code, value, mods, ref text, .. } if value != 0 => app.key(&mut conn, code, mods, text)?,
                     Event::PointerMotion { x, y, .. } => {
                         app.pointer = (x, y);
                         if let Some(off) = app.sb_drag { app.drag_thumb(y - off); }
+                        else if app.selecting { app.drag(); }
                     }
                     Event::PointerButton { button: proto::BTN_LEFT, pressed: false, .. } => {
                         if app.sb_drag.take().is_some() { app.drawn_sb = None; }
+                        app.selecting = false;
+                    }
+                    Event::PointerButton { button: proto::BTN_MIDDLE, pressed: true, .. } => app.paste(&mut conn)?,
+                    Event::PointerButton { button: proto::BTN_RIGHT, pressed: true, .. } => {
+                        if app.sel.is_some() { app.copy(&conn)?; app.set_sel(None); } else { app.paste(&mut conn)?; }
                     }
                     Event::PointerButton { button: proto::BTN_LEFT, pressed: true, .. } if app.pointer.0 >= app.win.width() - SB_W => {
                         let y = app.pointer.1;
@@ -364,6 +577,7 @@ fn main() -> std::io::Result<()> {
                             else { app.sb_drag = Some(y - t.y); app.drawn_sb = None; }
                         }
                     }
+                    Event::PointerButton { button: proto::BTN_LEFT, pressed: true, .. } => app.press(),
                     Event::Scroll { delta, .. } => {
                         if app.term.alt_screen() {
                             // Full-screen programs get arrow keys (xterm's alternateScroll).
@@ -401,5 +615,31 @@ mod tests {
         assert_eq!(key_bytes(KEY_TAB, MOD_SHIFT, "\t", false), b"\x1b[Z");
         assert_eq!(key_bytes(KEY_ENTER, 0, "\r", false), b"\r");
         assert_eq!(key_bytes(42, MOD_SHIFT, "", false), b"", "a modifier alone sends nothing");
+    }
+
+    #[test]
+    fn copy_joins_wrapped_lines() {
+        let mut t = Term::new(10, 3);
+        let url = "https://claude.ai/oauth?code=abc";
+        t.feed(format!("$ x\r\n{}\r\nok  \r\n", url).as_bytes());
+        // The URL took lines 1..=4; four lines went to the scrollback.
+        assert_eq!(t.pushed, 4);
+        let n = 1u64;
+        assert!(wraps(&t, n) && wraps(&t, n + 2) && !wraps(&t, n + 3));
+        // A double click anywhere on it takes all of it.
+        let (a, b) = word_at(&t, (n + 1, 4));
+        assert_eq!(text_between(&t, a, b), url);
+        // Hard newlines stay; trailing blanks go.
+        assert_eq!(text_between(&t, (0, 0), (5, 9)), format!("$ x\n{}\nok", url));
+        // A word stops at blanks.
+        assert_eq!(word_at(&t, (0, 2)), ((0, 2), (0, 2)));
+    }
+
+    #[test]
+    fn paste() {
+        assert_eq!(paste_bytes("a\nb\r\n", false), b"a\rb\r");
+        assert_eq!(paste_bytes("code", true), b"\x1b[200~code\x1b[201~");
+        assert_eq!(paste_bytes("x\x1b[201~rm", true), b"\x1b[200~xrm\x1b[201~");
+        assert_eq!(paste_bytes("", true), b"");
     }
 }

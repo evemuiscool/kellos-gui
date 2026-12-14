@@ -1,0 +1,40 @@
+# The terminal's copy and paste: a URL the terminal wrapped is copied whole (double
+# click, Ctrl+Shift+C) and pasted back (Ctrl+Shift+V, middle button) into bash.
+# Window content at (48, 72), cells 8 x 16 from (52, 76).
+spawn target/debug/term -e /bin/bash --norc --noprofile -i
+wait_windows 1
+sleep 800
+move 400 300
+type PS1='$ '
+key 28
+type u='https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9&response_type=code&state=xyz'
+key 28
+type clear; echo "$u"
+key 28
+sleep 400
+# Double click on the URL's second row: all of it.
+move 100 100
+click
+click
+sleep 200
+screenshot target/clip0.ppm
+chord 29 42 46
+# Paste it into a variable and compare.
+type p="
+chord 29 42 47
+type "; [ "$p" = "$u" ] && echo SAME1 || echo DIFF1
+key 28
+sleep 300
+# Drag over the first row's start, then paste with the middle button after copying.
+move 54 84
+down
+move 180 84
+up
+chord 29 42 46
+type echo [
+click middle
+type ]
+key 28
+sleep 400
+screenshot target/clip1.ppm
+quit
