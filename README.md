@@ -95,3 +95,7 @@ Firefox works too).
 - A fuller toolkit ❌
 
 The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).
+
+## License
+
+GPL-2.0-only (`LICENSE`), except the Terminus font (SIL Open Font License).

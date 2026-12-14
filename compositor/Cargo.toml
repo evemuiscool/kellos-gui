@@ -2,6 +2,7 @@
 name = "compositor"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # A window on the host's own desktop, for development (winit + softbuffer).

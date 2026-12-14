@@ -5,6 +5,7 @@ members = ["proto", "gfx", "client", "compositor", "apps/demo", "apps/term", "ap
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
+license = "GPL-2.0-only"
 
 [workspace.dependencies]
 libc = "0.2"
