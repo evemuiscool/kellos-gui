@@ -3,7 +3,7 @@
 # the demo from its shell by typing over the QEMU monitor, move and click the PS/2
 # mouse, and save screenshots.
 #
-#   tools/qemu-kellos.sh [KELLOS_DIR]     (default ../kellos)
+#   tools/qemu-kellos.sh [KELLOS_DIR]     (default: KELLOS_DIR, tools/lib/config.sh)
 #   GUI_APP=term tools/qemu-kellos.sh       the terminal instead: commands in bash, a
 #                                           resize by the window's corner
 #   GUI_APP=boot tools/qemu-kellos.sh       boot straight into the GUI (gui-autostart.sh),
@@ -16,7 +16,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 gui=$PWD
-os=$(cd "${1:-../kellos}" && pwd)
+. tools/lib/config.sh "$PWD"
+os=$(cd "${1:-$KELLOS_DIR}" && pwd)
 out=$gui/target/qemu
 mkdir -p "$out"
 rm -f "$out"/shot*.p?m "$out"/shot*.png
