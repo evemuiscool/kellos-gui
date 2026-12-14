@@ -1,0 +1,9 @@
+[package]
+name = "installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+client.workspace = true
+gfx.workspace = true
