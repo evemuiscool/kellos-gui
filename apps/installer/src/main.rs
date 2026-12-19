@@ -190,7 +190,7 @@ impl App {
                         "This installs Kellos onto a disk of this computer, next to what is on it.",
                         "",
                         "Kellos gets two partitions: an EFI partition (bootloader, kernel) and a data",
-                        "partition (your files, and the Rust toolchain, Firefox, git and Claude Code).",
+                        "partition (your files, and the Rust toolchain, Firefox and git).",
                         "If the disk has no free space, the installer can shrink another system's",
                         "ext4 partition (e.g. Debian's) to make room. Nothing else on the disk changes,",
                         "and the other system keeps booting as before.",
