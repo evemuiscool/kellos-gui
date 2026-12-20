@@ -27,14 +27,16 @@
 //! after such an Attach (no blank frame in between); dragging a left or top edge keeps
 //! the opposite edge where it was.
 //!
-//! The taskbar (panel.rs) sits along the bottom above the windows: the launcher menu,
-//! a button per window (click: focus it; on the focused window: minimise it; on a
-//! minimised one: bring it back), the clock. Windows are placed and moved so their
-//! title bars stay above it.
+//! The shell (shell/) sits above the windows: a bar across the top (Applications, the
+//! clock, the power menu), a dock at the bottom (the app library, pinned apps, open
+//! windows; clicking an app's item brings its windows up, minimises its only window if
+//! that is already the focused one, or starts it if it has none) and the app library
+//! (a searchable grid of every app). Windows are placed and maximised between the bar
+//! and the dock.
 //!
-//! Modes: a window can be maximised (the screen above the taskbar, title bar kept) or
-//! fullscreen (the whole screen, no decorations, drawn over the taskbar while it is the
-//! top window). The title bar's maximise button, a double click on the title bar or
+//! Modes: a window can be maximised (the screen between the top bar and the dock, title
+//! bar kept) or fullscreen (the whole screen, no decorations, drawn over the bar and the
+//! dock while it is the top window). The title bar's maximise button, a double click on the title bar or
 //! Alt+F10 toggle maximised; Alt+F11 toggles fullscreen; clients ask with `SetMode`.
 //! The window moves at once and the client is sent a `Configure` with the new size and
 //! state; until it attaches a buffer that size, its old content shows at the new place.
@@ -42,10 +44,10 @@
 //!
 //! Shortcuts the compositor keeps for itself: Ctrl+Alt+Backspace quits, Ctrl+Alt+T asks
 //! for a new terminal (`new_terminal`), Alt+Tab focuses the next window (bringing back
-//! a minimised one), Alt+F4 asks the focused one to close, Super opens the launcher
-//! menu and Esc closes it.
+//! a minimised one), Alt+F4 asks the focused one to close, Super opens the app
+//! library (typing searches it, Enter starts the first match) and Esc closes it.
 use crate::keymap::{self, Mods};
-use crate::panel::{Item, Panel, Task, PANEL_H};
+use crate::shell::{self, DockKind, Item, Shell, Task, DOCK_RESERVE, TOP_H};
 use gfx::{rgb, Canvas, Color, Rect};
 use proto::{Event, Request, Socket};
 use std::io;
@@ -55,13 +57,13 @@ const TITLE: i32 = 24;
 const BORDER: i32 = 1;
 const MAX_SIZE: u32 = 8192;
 
-const BORDER_COLOR: Color = rgb(0x1C, 0x20, 0x28);
-const TITLE_FOCUSED: Color = rgb(0x4C, 0x56, 0x6A);
-const TITLE_UNFOCUSED: Color = rgb(0x3B, 0x42, 0x52);
-const TITLE_TEXT: Color = rgb(0xEC, 0xEF, 0xF4);
-const TITLE_TEXT_DIM: Color = rgb(0x9A, 0xA3, 0xB5);
-const CLOSE_HOVER: Color = rgb(0xBF, 0x61, 0x6A);
-const BUTTON_HOVER: Color = rgb(0x5E, 0x68, 0x7E);
+const BORDER_COLOR: Color = rgb(0x0E, 0x0E, 0x11);
+const TITLE_FOCUSED: Color = rgb(0x2A, 0x2A, 0x30);
+const TITLE_UNFOCUSED: Color = rgb(0x1D, 0x1D, 0x21);
+const TITLE_TEXT: Color = rgb(0xEC, 0xEC, 0xEF);
+const TITLE_TEXT_DIM: Color = rgb(0x8A, 0x8E, 0x96);
+const CLOSE_HOVER: Color = rgb(0xD9, 0x5A, 0x4A);
+const BUTTON_HOVER: Color = rgb(0x3C, 0x3C, 0x45);
 /// Two presses on a title bar within this are a double click.
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -131,7 +133,7 @@ struct Window {
     dirty: Vec<Rect>,
     buffer: Option<Buffer>,
     mapped: bool,
-    /// Hidden by its taskbar button (still mapped: it keeps its button).
+    /// Hidden from its dock item (still mapped: it keeps its place in the dock).
     minimized: bool,
     /// Size asked for with Configure and not yet attached (one in flight at a time).
     configured: Option<(i32, i32)>,
@@ -268,10 +270,6 @@ impl Window {
         c.fill(tb, if focused { TITLE_FOCUSED } else { TITLE_UNFOCUSED });
         if hover == Some(Hit::Close) { c.fill(cb, CLOSE_HOVER); }
         if hover == Some(Hit::Max) { c.fill(mb, BUTTON_HOVER); }
-        // The title, clipped so it can't run under the buttons.
-        c.set_clip(Rect::new(tb.x + 8, tb.y, mb.x - tb.x - 12, TITLE));
-        c.text(tb.x + 8, tb.y + (TITLE - 16) / 2, &self.title, if focused { TITLE_TEXT } else { TITLE_TEXT_DIM });
-        c.set_clip(Rect::new(0, 0, f.w, f.h));
         // The close button's X.
         let col = |h| if focused || hover == Some(h) { TITLE_TEXT } else { TITLE_TEXT_DIM };
         for i in 4..cb.w - 4 {
@@ -290,6 +288,15 @@ impl Window {
         } else {
             box_(&mut c, Rect::new(mb.x + 4, mb.y + 4, mb.w - 8, mb.h - 8), false);
         }
+        // The title (Noto Sans), cut short with "…" before the buttons.
+        let (size, wt) = (13.0, shell::paint::Weight::Medium);
+        let room = (mb.x - tb.x - 20) as f32;
+        let title = shell::paint::ellipsize(&self.title, size, wt, room);
+        let ty = tb.y as f32 + (TITLE as f32 - shell::paint::line_height(size, wt)) / 2.0;
+        let tc = if focused { TITLE_TEXT } else { TITLE_TEXT_DIM };
+        let clip = Rect::new(tb.x + 10, tb.y, (mb.x - tb.x - 12).max(0), TITLE);
+        shell::paint::text_into(&mut self.surface, f.w as usize, clip, (tb.x + 10) as f32, ty, &title, size, wt,
+            shell::paint::rgb((tc >> 16) as u8, (tc >> 8) as u8, tc as u8));
         self.mark(tb);
     }
 }
@@ -315,10 +322,10 @@ pub struct Scene<'a> { pub layers: Vec<Layer<'a>> }
 
 pub const BACKGROUND_LAYER: u64 = 0;
 pub const CURSOR_LAYER: u64 = 1;
-pub const PANEL_LAYER: u64 = 2;
-pub const MENU_LAYER: u64 = 3;
+/// The shell's layers: shell::LAYERS ids from here.
+pub const SHELL_LAYER: u64 = 2;
 /// Window layers count up from here.
-const FIRST_WINDOW_LAYER: u64 = 4;
+const FIRST_WINDOW_LAYER: u64 = SHELL_LAYER + shell::LAYERS;
 
 struct Client { sock: Socket, name: String, dead: bool }
 
@@ -349,8 +356,14 @@ pub struct Comp {
     pub height: i32,
     /// The CPU-composited frame (empty until render or screenshot needs it).
     frame: Vec<u32>,
-    /// The background: one column, stretched across the screen.
+    /// The wallpaper, bg_w x bg_h: the desktop times the shell's scale (sharp on a
+    /// scaled-up desktop), and which it is.
     bg: Vec<u32>,
+    bg_w: i32,
+    bg_h: i32,
+    wallpaper: shell::wallpaper::Choice,
+    /// A wallpaper being drawn on another thread: what, its size, its pixels.
+    bg_rx: Option<std::sync::mpsc::Receiver<(shell::wallpaper::Choice, i32, i32, Result<Vec<u32>, String>)>>,
     /// The cursor image, 0xAARRGGBB, cursor_w x cursor_h, its hot spot at `hot`.
     cursor: Vec<u32>,
     cursor_w: i32,
@@ -375,8 +388,8 @@ pub struct Comp {
     btn_hover: Option<((usize, u32), Hit)>,
     /// The last left press on a title bar (for double clicks).
     title_click: Option<((usize, u32), std::time::Instant)>,
-    /// Whether the taskbar was on screen at the last `sync_panel`.
-    panel_was_shown: bool,
+    /// Whether the top bar and dock were on screen at the last `sync_bars`.
+    bars_were_shown: bool,
     mods: Mods,
     placed: i32,
     /// The clipboard text (`SetClipboard`/`GetClipboard`).
@@ -384,8 +397,8 @@ pub struct Comp {
     pub quit: bool,
     /// Ctrl+Alt+T was pressed: main starts a terminal and clears this.
     pub new_terminal: bool,
-    pub panel: Panel,
-    /// Programs picked in the launcher menu, for main to start.
+    pub shell: Shell,
+    /// Programs picked in the shell, for main to start.
     pub launch: Vec<Vec<String>>,
 }
 
@@ -439,26 +452,22 @@ fn cursor_image(shape: CursorShape) -> (Vec<u32>, i32, i32, (i32, i32)) {
 impl Comp {
     pub fn new(width: i32, height: i32) -> Comp {
         let mut c = Comp {
-            width, height, frame: Vec::new(), bg: Vec::new(), cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
+            width, height, frame: Vec::new(), bg: Vec::new(), bg_w: width, bg_h: height, wallpaper: shell::wallpaper::Choice::DEFAULT, bg_rx: None, cursor: Vec::new(), cursor_w: 0, cursor_h: 0, hot: (0, 0),
             shape: CursorShape::Arrow, statics_dirty: true, next_layer: FIRST_WINDOW_LAYER,
             damage: Vec::new(), clients: Vec::new(), windows: Vec::new(), cx: width / 2, cy: height / 2, buttons: 0, drag: None, hover: None, focus: None,
-            btn_hover: None, title_click: None, panel_was_shown: true, mods: Mods::default(), placed: 0, clipboard: Vec::new(), quit: false, new_terminal: false,
-            panel: Panel::new(width, height, PANEL_LAYER, MENU_LAYER), launch: Vec::new(),
+            btn_hover: None, title_click: None, bars_were_shown: true, mods: Mods::default(), placed: 0, clipboard: Vec::new(), quit: false, new_terminal: false,
+            shell: Shell::new(width, height, SHELL_LAYER), launch: Vec::new(),
         };
-        c.refresh_panel();
-        // A vertical gradient.
-        c.bg = (0..height).map(|y| {
-            let t = y * 255 / height.max(1);
-            rgb((0x2E + t * 0x10 / 255) as u8, (0x34 + t * 0x08 / 255) as u8, (0x40 + t * 0x18 / 255) as u8)
-        }).collect();
+        c.refresh_shell();
+        c.bg = shell::wallpaper::draw(&shell::wallpaper::THEMES[0], width, height);
         (c.cursor, c.cursor_w, c.cursor_h, c.hot) = cursor_image(CursorShape::Arrow);
         c.damage(c.screen());
         c
     }
 
     fn screen(&self) -> Rect { Rect::new(0, 0, self.width, self.height) }
-    /// Height of the screen above the taskbar.
-    fn work_h(&self) -> i32 { self.height - PANEL_H }
+    /// Where windows go: between the top bar and the dock.
+    fn work(&self) -> Rect { Rect::new(0, TOP_H, self.width, self.height - TOP_H - DOCK_RESERVE) }
     fn damage(&mut self, r: Rect) {
         let r = r.intersect(&self.screen());
         if !r.is_empty() { self.damage.push(r); }
@@ -519,14 +528,14 @@ impl Comp {
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => self.remove_client(key),
         }
-        self.sync_panel();
+        self.sync_bars();
     }
 
     /// Clients whose sends failed are dropped here (not in the middle of input routing).
     pub fn reap_dead(&mut self) {
         let dead: Vec<usize> = self.clients.iter().enumerate().filter(|(_, c)| c.as_ref().is_some_and(|c| c.dead)).map(|(i, _)| i).collect();
         for k in dead { self.remove_client(k); }
-        self.sync_panel();
+        self.sync_bars();
     }
 
     fn remove_client(&mut self, key: usize) {
@@ -551,7 +560,8 @@ impl Comp {
                 let n = self.placed % 10;
                 self.placed += 1;
                 let x = (48 + n * 32).min((self.width - width as i32 - BORDER).max(BORDER));
-                let y = (48 + TITLE + n * 32).min((self.work_h() - height as i32 - BORDER).max(TITLE + BORDER));
+                let work = self.work();
+                let y = (work.y + 16 + TITLE + n * 32).min((work.bottom() - height as i32 - BORDER).max(work.y + TITLE + BORDER));
                 let layer = self.next_layer;
                 self.next_layer += 1;
                 let mut w = Window::new(client, id, layer, title, x, y, width as i32, height as i32);
@@ -563,7 +573,7 @@ impl Comp {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
                 self.windows[i].title = title;
                 self.redecorate(i);
-                if self.windows[i].mapped { self.refresh_panel(); }
+                if self.windows[i].mapped { self.refresh_shell(); }
             }
             Request::Attach { id, width, height, stride } => {
                 let i = self.win((client, id)).ok_or_else(|| inval("no such window"))?;
@@ -652,7 +662,7 @@ impl Comp {
             let top = self.windows.iter().rev().find(|w| w.shown()).map(|w| (w.client, w.id));
             self.set_focus(top);
         }
-        if w.mapped { self.refresh_panel(); }
+        if w.mapped { self.refresh_shell(); }
         self.update_hover();
     }
 
@@ -705,7 +715,7 @@ impl Comp {
         if mode == Mode::Fullscreen { self.windows[i].before_full = old; }
         let target = match mode {
             Mode::Normal => self.windows[i].normal,
-            Mode::Maximized => Rect::new(BORDER, TITLE + BORDER, self.width - 2 * BORDER, self.work_h() - TITLE - 2 * BORDER),
+            Mode::Maximized => { let a = self.work(); Rect::new(BORDER, a.y + TITLE + BORDER, self.width - 2 * BORDER, a.h - TITLE - 2 * BORDER) }
             Mode::Fullscreen => self.screen(),
         };
         if self.drag.is_some_and(|d| d.key() == key) { self.drag = None; }
@@ -798,10 +808,10 @@ impl Comp {
                 self.send(new.0, Event::Focus { id: new.1, focused: true });
             }
         }
-        self.refresh_panel();
+        self.refresh_shell();
     }
 
-    /// Hide window i (its taskbar button stays); focus goes to the top window left.
+    /// Hide window i (it stays in the dock); focus goes to the top window left.
     fn minimize(&mut self, i: usize) {
         let w = &mut self.windows[i];
         if w.minimized { return; }
@@ -812,7 +822,7 @@ impl Comp {
             let top = self.windows.iter().rev().find(|w| w.shown()).map(|w| (w.client, w.id));
             self.set_focus(top); // None: nothing has the keyboard
         }
-        self.refresh_panel();
+        self.refresh_shell();
         self.update_hover();
     }
 
@@ -823,99 +833,254 @@ impl Comp {
         self.damage(self.windows[i].frame());
         self.raise(i);
         self.set_focus(Some(key));
-        self.refresh_panel();
+        self.refresh_shell();
         self.update_hover();
     }
 
-    // ---------- taskbar ----------
+    // ---------- the shell ----------
 
-    /// The taskbar is on screen unless a fullscreen window is on top (an open launcher
-    /// menu brings it back).
-    fn panel_shown(&self) -> bool {
-        self.panel.menu_open() || !self.windows.iter().rev().find(|w| w.shown()).is_some_and(|w| w.mode == Mode::Fullscreen)
+    /// The top bar and the dock are on screen unless a fullscreen window is on top (an
+    /// open library or power menu brings them back).
+    fn bars_shown(&self) -> bool {
+        self.shell.library_open() || self.shell.popup_open() || self.shell.walls_open()
+            || !self.windows.iter().rev().find(|w| w.shown()).is_some_and(|w| w.mode == Mode::Fullscreen)
     }
 
-    /// What of the taskbar or its menu is at (x, y), if it is on screen.
-    fn panel_hit(&self, x: i32, y: i32) -> Option<Item> {
-        let item = self.panel.hit(x, y);
-        if self.panel_shown() || matches!(item, Some(Item::Menu | Item::Entry(_))) { item } else { None }
+    /// What of the shell is at (x, y), if it is on screen.
+    fn shell_hit(&self, x: i32, y: i32) -> Option<Item> { self.shell.hit(x, y, self.bars_shown()) }
+
+    /// The shell's layers on screen, bottom to top.
+    fn shell_surfaces(&self) -> Vec<&shell::Surface> {
+        let mut v = Vec::new();
+        if self.bars_shown() { v.extend([&self.shell.top, &self.shell.dock]); }
+        v.extend(self.shell.overlays());
+        v
     }
 
-    /// The taskbar came or went: damage where it is.
-    fn sync_panel(&mut self) {
-        let shown = self.panel_shown();
-        if shown != self.panel_was_shown {
-            self.panel_was_shown = shown;
-            let r = self.panel.bar.rect;
-            self.damage(r);
+    fn damage_all(&mut self, rs: Vec<Rect>) { for r in rs { self.damage(r); } }
+
+    /// The bars came or went: damage where they are.
+    fn sync_bars(&mut self) {
+        let shown = self.bars_shown();
+        if shown != self.bars_were_shown {
+            self.bars_were_shown = shown;
+            let (t, d) = (self.shell.top.rect, self.shell.dock.rect);
+            self.damage(t);
+            self.damage(d);
             self.update_hover();
         }
     }
 
-    /// Redraw the taskbar for the windows (in the order they were made), focus and hover.
-    fn refresh_panel(&mut self) {
+    /// Tell the shell about the windows (in the order they were made) and focus.
+    fn refresh_shell(&mut self) {
         let mut ws: Vec<&Window> = self.windows.iter().filter(|w| w.mapped).collect();
         ws.sort_by_key(|w| w.layer);
         let tasks: Vec<Task> = ws.iter().map(|w| Task {
-            key: (w.client, w.id), title: w.title.clone(), focused: self.focus == Some((w.client, w.id)), minimized: w.minimized,
+            key: (w.client, w.id), title: w.title.clone(),
+            client: self.clients.get(w.client).and_then(|c| c.as_ref()).map(|c| c.name.clone()).unwrap_or_default(),
+            focused: self.focus == Some((w.client, w.id)),
         }).collect();
-        let r = self.panel.draw(&tasks);
-        self.damage(r);
+        let d = self.shell.set_tasks(tasks);
+        self.damage_all(d);
     }
 
-    fn toggle_menu(&mut self) {
-        if self.panel.menu_open() { self.close_menu(); return; }
-        let r = self.panel.open_menu();
-        self.damage(r);
-        self.refresh_panel();
+    /// Draw the shell and the wallpaper at `s` device pixels per desktop pixel (the
+    /// backend's scale).
+    pub fn set_ui_scale(&mut self, s: i32) {
+        let d = self.shell.set_scale(s);
+        self.damage_all(d);
+        self.set_wallpaper(self.wallpaper.clone(), false, true);
     }
 
-    fn close_menu(&mut self) {
-        if let Some(r) = self.panel.close_menu() {
-            self.damage(r);
-            self.refresh_panel();
+    /// The wallpaper to draw at the next set_ui_scale (start-up: drawn once, at the
+    /// screen's resolution).
+    pub fn choose_wallpaper(&mut self, c: shell::wallpaper::Choice) { self.wallpaper = c; }
+
+    /// Put wallpaper `c` up (and keep it as the choice, when `save`): now when `wait`,
+    /// else drawn on another thread and put up by `tick`.
+    pub fn set_wallpaper(&mut self, c: shell::wallpaper::Choice, save: bool, wait: bool) {
+        use shell::wallpaper;
+        let (w, h) = (self.width * self.shell.s, self.height * self.shell.s);
+        if save { wallpaper::save(&c); }
+        if wait {
+            self.bg_rx = None;
+            let r = wallpaper::render(&c, w, h);
+            self.put_wallpaper(c, w, h, r);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c2 = c.clone();
+        std::thread::Builder::new().name("wallpaper".into())
+            .spawn(move || { let r = wallpaper::render(&c2, w, h); let _ = tx.send((c2, w, h, r)); })
+            .expect("wallpaper thread");
+        self.bg_rx = Some(rx);
+        // The picker shows it chosen straight away.
+        let d = self.shell.set_wallpaper(c);
+        self.damage_all(d);
+    }
+
+    fn put_wallpaper(&mut self, c: shell::wallpaper::Choice, w: i32, h: i32, r: Result<Vec<u32>, String>) {
+        let r = r.or_else(|e| {
+            // Unreadable (gone, not a picture): the built-in one, when nothing is up yet.
+            eprintln!("compositor: wallpaper {}", e);
+            if (self.bg_w, self.bg_h) == (w, h) { return Err(()); }
+            Ok(shell::wallpaper::draw(&shell::wallpaper::THEMES[0], w, h))
+        });
+        let ok = r.is_ok();
+        if let Ok(px) = r {
+            (self.bg, self.bg_w, self.bg_h) = (px, w, h);
+            self.wallpaper = if ok { c } else { shell::wallpaper::Choice::DEFAULT };
+            self.statics_dirty = true;
+            self.damage(self.screen());
+        }
+        let d = self.shell.set_wallpaper(self.wallpaper.clone());
+        self.damage_all(d);
+    }
+
+    /// The wallpaper picker, over everything else.
+    fn open_walls(&mut self) {
+        let mut d = self.shell.close_library();
+        d.extend(self.shell.close_popup());
+        d.extend(self.shell.open_walls(self.wallpaper.clone()));
+        self.damage_all(d);
+        self.update_hover();
+    }
+
+    /// The programs the shell offers, and its power menu.
+    pub fn set_apps(&mut self, apps: Vec<shell::App>, power: Vec<shell::App>) {
+        self.shell.apps = apps;
+        self.shell.power = power;
+        let d = self.shell.redraw_all();
+        self.damage_all(d);
+        self.refresh_shell();
+    }
+
+    fn toggle_library(&mut self) {
+        let d = if self.shell.library_open() {
+            self.shell.close_library()
+        } else {
+            let mut d = self.shell.close_popup();
+            d.extend(self.shell.close_walls());
+            d.extend(self.shell.open_library());
+            d
+        };
+        self.damage_all(d);
+        self.update_hover();
+    }
+
+    fn close_menus(&mut self) {
+        let mut d = self.shell.close_library();
+        d.extend(self.shell.close_popup());
+        d.extend(self.shell.close_walls());
+        self.damage_all(d);
+    }
+
+    fn launch_app(&mut self, i: usize) {
+        let Some(a) = self.shell.apps.get(i) else { return };
+        if a.id == "wallpaper" && a.argv.is_empty() {
+            self.open_walls();
+        } else {
+            self.launch.push(a.argv.clone());
         }
     }
 
-    /// A left press on the taskbar or the menu.
-    fn panel_click(&mut self, item: Item) {
+    /// A left press on the shell.
+    fn shell_click(&mut self, item: Item) {
         match item {
-            Item::Launcher => self.toggle_menu(),
-            Item::Entry(n) => {
-                let Some(app) = self.panel.apps.get(n) else { return };
-                if app.confirm.is_some() && self.panel.armed != Some(n) {
+            Item::Apps => self.toggle_library(),
+            Item::Power => {
+                let d = if self.shell.popup_open() {
+                    self.shell.close_popup()
+                } else {
+                    let mut d = self.shell.close_library();
+                    d.extend(self.shell.close_walls());
+                    d.extend(self.shell.open_popup());
+                    d
+                };
+                self.damage_all(d);
+                self.update_hover();
+            }
+            Item::PopupEntry(n) => {
+                let Some(app) = self.shell.power.get(n) else { return };
+                if app.confirm.is_some() && self.shell.armed != Some(n) {
                     // First click on Shut Down / Restart: ask for a second one.
-                    self.panel.armed = Some(n);
-                    if let Some(r) = self.panel.draw_menu() { self.damage(r); }
+                    let d = self.shell.arm(n);
+                    self.damage_all(d);
                     return;
                 }
                 self.launch.push(app.argv.clone());
-                self.close_menu();
+                self.close_menus();
+                self.update_hover();
             }
-            Item::Task(key) => {
-                let Some(i) = self.win(key) else { return };
-                let on_top = self.windows.iter().rposition(|w| w.shown()) == Some(i);
-                if self.windows[i].minimized {
-                    self.restore(i);
-                } else if self.focus == Some(key) && on_top {
-                    self.minimize(i);
-                } else {
-                    self.raise(i);
-                    self.set_focus(Some(key));
-                    self.update_hover();
+            Item::LibEntry(n) => {
+                let i = self.shell.filtered().get(n).copied();
+                self.close_menus();
+                if let Some(i) = i { self.launch_app(i); }
+                self.update_hover();
+            }
+            Item::WallEntry(n) => {
+                // Stays open, to try another.
+                if let Some(c) = self.shell.wall_list.get(n).cloned() {
+                    if c != self.wallpaper { self.set_wallpaper(c, true, false); }
                 }
             }
-            Item::Bar | Item::Clock | Item::Menu => {}
+            Item::DockItem(n) => {
+                let Some(d) = self.shell.dock_items.get(n) else { return };
+                let (kind, windows) = (d.kind, d.windows.clone());
+                match kind {
+                    DockKind::Library => self.toggle_library(),
+                    DockKind::App(i) if windows.is_empty() => self.launch_app(i),
+                    _ => self.activate(&windows),
+                }
+            }
+            Item::Top | Item::Dock | Item::Library | Item::Search | Item::Popup | Item::Walls => {}
         }
     }
 
-    /// The clock changed minute: redraw it.
+    /// A dock item's windows were clicked: bring them up. If one of them is already the
+    /// focused top window, go on to the next (or minimise it, when it is the only one).
+    fn activate(&mut self, keys: &[(usize, u32)]) {
+        let top = self.windows.iter().rposition(|w| w.shown()).map(|i| (self.windows[i].client, self.windows[i].id));
+        if let Some(f) = self.focus.filter(|f| top == Some(*f)) {
+            if let Some(pos) = keys.iter().position(|k| *k == f) {
+                if keys.len() == 1 {
+                    if let Some(i) = self.win(f) { self.minimize(i); }
+                } else if let Some(i) = self.win(keys[(pos + 1) % keys.len()]) {
+                    self.restore(i);
+                }
+                return;
+            }
+        }
+        // The highest of them on screen, else the first (minimised) one.
+        let pick = self.windows.iter().rposition(|w| w.shown() && keys.contains(&(w.client, w.id)))
+            .or_else(|| keys.first().and_then(|&k| self.win(k)));
+        if let Some(i) = pick { self.restore(i); }
+    }
+
+    /// The clock changed minute: redraw it. Thumbnails and a wallpaper drawn on
+    /// other threads: put them up.
     pub fn tick(&mut self) {
-        if self.panel.tick() { self.refresh_panel(); }
+        let mut d = self.shell.tick();
+        d.extend(self.shell.poll_walls());
+        self.damage_all(d);
+        if let Some(rx) = &self.bg_rx {
+            match rx.try_recv() {
+                Ok((c, w, h, r)) => {
+                    self.bg_rx = None;
+                    // Drawn for an older scale: again, at this one.
+                    if (w, h) == (self.width * self.shell.s, self.height * self.shell.s) { self.put_wallpaper(c, w, h, r) } else { self.set_wallpaper(c, false, false) }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bg_rx = None,
+            }
+        }
     }
 
     /// When `tick` next has something to do.
-    pub fn next_tick(&self) -> std::time::Duration { self.panel.next_tick() }
+    pub fn next_tick(&self) -> std::time::Duration {
+        if self.shell.walls_loading() || self.bg_rx.is_some() { return std::time::Duration::from_millis(30); }
+        self.shell.next_tick()
+    }
 
     /// Redraw window i's title bar for the current focus and hover.
     fn redecorate(&mut self, i: usize) {
@@ -928,9 +1093,9 @@ impl Comp {
     }
 
     /// The topmost window on screen whose frame (or resize grip) is under (x, y), and
-    /// what of it; none where the taskbar or its menu is.
+    /// what of it; none where the shell is.
     fn window_at(&self, x: i32, y: i32) -> Option<(usize, Hit)> {
-        if self.panel_hit(x, y).is_some() { return None; }
+        if self.shell_hit(x, y).is_some() { return None; }
         self.windows.iter().enumerate().rev().filter(|(_, w)| w.shown()).find_map(|(i, w)| w.hit(x, y).map(|h| (i, h)))
     }
 
@@ -954,6 +1119,11 @@ impl Comp {
             Input::Motion { dx, dy } => self.move_cursor(self.cx + dx, self.cy + dy),
             Input::MoveTo { x, y } => self.move_cursor(x, y),
             Input::Button { code, pressed } => self.button(code, pressed),
+            Input::Scroll { delta } if self.drag.is_none() && matches!(self.shell_hit(self.cx, self.cy), Some(Item::Walls | Item::WallEntry(_))) => {
+                let d = self.shell.scroll_walls(delta);
+                self.damage_all(d);
+                self.update_hover();
+            }
             Input::Scroll { delta } => {
                 let target = match self.drag { Some(Drag::Grab { key }) => Some(key), _ => self.hover };
                 if let Some((c, id)) = target { self.send(c, Event::Scroll { id, delta }); }
@@ -961,7 +1131,7 @@ impl Comp {
             Input::Key { code, value } => self.key(code, value),
             Input::Quit => self.quit = true,
         }
-        self.sync_panel();
+        self.sync_bars();
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) {
@@ -982,7 +1152,8 @@ impl Comp {
                 let old = self.windows[i].frame();
                 // Keep the title bar reachable.
                 self.windows[i].x = (x - dx).clamp(-self.windows[i].w + 40, self.width - 40);
-                self.windows[i].y = (y - dy).clamp(TITLE + BORDER, self.work_h() - 8);
+                let work = self.work();
+                self.windows[i].y = (y - dy).clamp(work.y + TITLE + BORDER, work.bottom() - 8);
                 let new = self.windows[i].frame();
                 self.damage(old);
                 self.damage(new);
@@ -996,12 +1167,9 @@ impl Comp {
     fn update_hover(&mut self) {
         let (x, y) = (self.cx, self.cy);
         self.update_cursor();
-        let item = if self.drag.is_none() { self.panel_hit(x, y) } else { None };
-        if item != self.panel.hover {
-            self.panel.hover = item;
-            self.refresh_panel();
-            if let Some(r) = self.panel.draw_menu() { self.damage(r); }
-        }
+        let item = if self.drag.is_none() { self.shell_hit(x, y) } else { None };
+        let d = self.shell.set_hover(item);
+        self.damage_all(d);
         let under = self.window_at(x, y);
         let btn = under.filter(|&(_, h)| matches!(h, Hit::Close | Hit::Max)).map(|(i, h)| ((self.windows[i].client, self.windows[i].id), h));
         if btn != self.btn_hover {
@@ -1032,13 +1200,22 @@ impl Comp {
         if pressed { self.buttons |= bit } else { self.buttons &= !bit }
         if pressed {
             if self.drag.is_none() {
-                let item = self.panel_hit(self.cx, self.cy);
-                if !matches!(item, Some(Item::Menu | Item::Entry(_) | Item::Launcher)) { self.close_menu(); }
+                let item = self.shell_hit(self.cx, self.cy);
+                // A press anywhere but the menus and what opens them closes them.
+                let keep = match item {
+                    Some(Item::Library | Item::LibEntry(_) | Item::Search | Item::Apps | Item::Popup | Item::PopupEntry(_) | Item::Power
+                        | Item::Walls | Item::WallEntry(_)) => true,
+                    Some(Item::DockItem(n)) => self.shell.dock_items.get(n).is_some_and(|d| d.kind == DockKind::Library),
+                    _ => false,
+                };
+                if !keep { self.close_menus(); }
                 if let Some(item) = item {
-                    if code == proto::BTN_LEFT { self.panel_click(item); }
+                    if code == proto::BTN_LEFT { self.shell_click(item); }
                     return;
                 }
                 let Some((i, hit)) = self.window_at(self.cx, self.cy) else {
+                    // The desktop: a right click there picks the wallpaper.
+                    if code == proto::BTN_RIGHT { self.open_walls(); }
                     return;
                 };
                 let key = (self.windows[i].client, self.windows[i].id);
@@ -1123,11 +1300,11 @@ impl Comp {
                 return;
             }
             if code == keymap::KEY_LEFTMETA || code == keymap::KEY_RIGHTMETA {
-                if value == 1 { self.toggle_menu(); }
+                if value == 1 { self.toggle_library(); }
                 return;
             }
-            if code == keymap::KEY_ESC && self.panel.menu_open() {
-                if value == 1 { self.close_menu(); }
+            if code == keymap::KEY_ESC && (self.shell.library_open() || self.shell.popup_open() || self.shell.walls_open()) {
+                if value == 1 { self.close_menus(); self.update_hover(); }
                 return;
             }
             if alt && (code == keymap::KEY_F10 || code == keymap::KEY_F11) {
@@ -1142,6 +1319,19 @@ impl Comp {
                 return;
             }
         }
+        // The open library takes the keyboard: typing searches, Enter starts the first match.
+        if self.shell.library_open() {
+            if value == 0 || m & (proto::MOD_CTRL | proto::MOD_ALT | proto::MOD_SUPER) != 0 { return; }
+            if code == keymap::KEY_ENTER || code == keymap::KEY_KPENTER {
+                if let Some(&i) = self.shell.filtered().first() { self.launch_app(i); }
+                self.close_menus();
+                self.update_hover();
+                return;
+            }
+            let d = self.shell.type_text(&keymap::text(code, m));
+            self.damage_all(d);
+            return;
+        }
         if let Some((c, id)) = self.focus {
             let text = if value == 0 { String::new() } else { keymap::text(code, m) };
             self.send(c, Event::Key { id, code, value, mods: m, text });
@@ -1150,63 +1340,61 @@ impl Comp {
 
     // ---------- drawing ----------
 
+    /// The CPU frame's size: the desktop times the shell's scale (a CPU backend with
+    /// a scale shows windows enlarged and the shell at the screen's own resolution).
+    pub fn frame_size(&self) -> (i32, i32) { (self.width * self.shell.s, self.height * self.shell.s) }
+
     /// Recomposite what is damaged into `frame` (CPU backends); returns those
-    /// rectangles (for the backend).
+    /// rectangles, in frame pixels (for the backend).
     pub fn render(&mut self) -> Vec<Rect> {
         let mut damage = std::mem::take(&mut self.damage);
-        if self.frame.len() != (self.width * self.height) as usize {
-            self.frame = vec![0; (self.width * self.height) as usize];
+        let (fw, fh) = self.frame_size();
+        if self.frame.len() != (fw * fh) as usize {
+            self.frame = vec![0; (fw * fh) as usize];
             damage = vec![self.screen()];
         }
         if damage.is_empty() { return damage; }
         // Many small rectangles cost more than their bounding box.
         if damage.len() > 32 { damage = vec![damage.iter().fold(Rect::default(), |a, r| a.union(r))]; }
-        let (w, h) = (self.width, self.height);
+        let s = self.shell.s;
+        let up = |r: Rect| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s);
         let mut frame = std::mem::take(&mut self.frame);
         {
-            let mut c = Canvas::new(&mut frame, w, h, w as usize);
+            let mut c = Canvas::new(&mut frame, fw, fh, fw as usize);
             for r in &damage {
-                c.set_clip(*r);
-                for y in r.y..r.bottom() { c.fill(Rect::new(r.x, y, r.w, 1), self.bg[y as usize]); }
+                c.set_clip(up(*r));
+                c.copy_scaled(up(self.screen()), &self.bg, self.bg_w, self.bg_h);
                 for win in &self.windows {
                     let f = win.frame();
-                    if win.shown() && !f.intersect(r).is_empty() { c.blit(f.x, f.y, &win.surface, f.w, f.h, f.w as usize); }
+                    if win.shown() && !f.intersect(r).is_empty() { c.copy_scaled(up(f), &win.surface, f.w, f.h); }
                 }
-                for s in self.panel_shown().then_some(&self.panel.bar).into_iter().chain(self.panel.menu.as_ref()) {
-                    let f = s.rect;
-                    if !f.intersect(r).is_empty() { c.blit(f.x, f.y, &s.px, f.w, f.h, f.w as usize); }
+                for sf in self.shell_surfaces() {
+                    if !sf.rect.intersect(r).is_empty() { let (tw, th) = sf.tex(); c.blend_scaled(up(sf.rect), &sf.px, tw, th); }
                 }
-                self.draw_cursor(&mut c);
+                c.blend_scaled(up(self.cursor_rect()), &self.cursor, self.cursor_w, self.cursor_h);
             }
         }
+        let damage: Vec<Rect> = damage.into_iter().map(up).collect();
         self.frame = frame;
         // Nobody wants the surfaces' changes here.
         for win in &mut self.windows { win.dirty.clear(); }
-        self.panel.bar.dirty.clear();
-        if let Some(m) = self.panel.menu.as_mut() { m.dirty.clear(); }
+        for s in self.shell.surfaces_mut() { s.dirty.clear(); }
         self.statics_dirty = false;
         damage
-    }
-
-    fn draw_cursor(&self, c: &mut Canvas) {
-        let r = self.cursor_rect();
-        for (i, &p) in self.cursor.iter().enumerate() {
-            if p >> 24 != 0 { c.fill(Rect::new(r.x + i as i32 % self.cursor_w, r.y + i as i32 / self.cursor_w, 1, 1), p & 0xFF_FFFF); }
-        }
     }
 
     /// The layers to show (GPU backends). Call `scene_done` once they are taken.
     pub fn scene(&self) -> Scene<'_> {
         let all = |w: i32, h: i32| if self.statics_dirty { vec![Rect::new(0, 0, w, h)] } else { Vec::new() };
-        let mut layers = vec![Layer { id: BACKGROUND_LAYER, rect: self.screen(), tex_w: 1, tex_h: self.height,
-            pixels: &self.bg, dirty: all(1, self.height), opaque: true }];
+        let mut layers = vec![Layer { id: BACKGROUND_LAYER, rect: self.screen(), tex_w: self.bg_w, tex_h: self.bg_h,
+            pixels: &self.bg, dirty: all(self.bg_w, self.bg_h), opaque: true }];
         for w in self.windows.iter().filter(|w| w.shown()) {
             let f = w.frame();
             layers.push(Layer { id: w.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &w.surface, dirty: w.dirty.clone(), opaque: true });
         }
-        for s in self.panel_shown().then_some(&self.panel.bar).into_iter().chain(self.panel.menu.as_ref()) {
-            let f = s.rect;
-            layers.push(Layer { id: s.layer, rect: f, tex_w: f.w, tex_h: f.h, pixels: &s.px, dirty: s.dirty.clone(), opaque: true });
+        for s in self.shell_surfaces() {
+            let (tw, th) = s.tex();
+            layers.push(Layer { id: s.layer, rect: s.rect, tex_w: tw, tex_h: th, pixels: &s.px, dirty: s.dirty.clone(), opaque: false });
         }
         layers.push(Layer { id: CURSOR_LAYER, rect: self.cursor_rect(), tex_w: self.cursor_w, tex_h: self.cursor_h, pixels: &self.cursor,
             dirty: all(self.cursor_w, self.cursor_h), opaque: false });
@@ -1218,8 +1406,7 @@ impl Comp {
         self.damage.clear();
         // Windows not on screen keep theirs: they are not in a scene yet.
         for win in self.windows.iter_mut().filter(|w| w.shown()) { win.dirty.clear(); }
-        self.panel.bar.dirty.clear();
-        if let Some(m) = self.panel.menu.as_mut() { m.dirty.clear(); }
+        for s in self.shell.surfaces_mut() { s.dirty.clear(); }
         self.statics_dirty = false;
     }
 
@@ -1228,14 +1415,13 @@ impl Comp {
     pub fn cpu_frame(&mut self) -> &[u32] {
         let pending = self.damage.clone();
         let dirty: Vec<Vec<Rect>> = self.windows.iter().map(|w| w.dirty.clone()).collect();
-        let panel_dirty = (self.panel.bar.dirty.clone(), self.panel.menu.as_ref().map(|m| m.dirty.clone()));
+        let shell_dirty: Vec<Vec<Rect>> = self.shell.surfaces_mut().map(|s| s.dirty.clone()).collect();
         let statics = self.statics_dirty;
         self.frame.clear();
         self.render();
         self.damage = pending;
         for (w, d) in self.windows.iter_mut().zip(dirty) { w.dirty = d; }
-        self.panel.bar.dirty = panel_dirty.0;
-        if let (Some(m), Some(d)) = (self.panel.menu.as_mut(), panel_dirty.1) { m.dirty = d; }
+        for (s, d) in self.shell.surfaces_mut().zip(shell_dirty) { s.dirty = d; }
         self.statics_dirty = statics;
         &self.frame
     }
@@ -1243,7 +1429,8 @@ impl Comp {
     /// Write the frame as a binary PPM.
     pub fn screenshot(&mut self, path: &str) -> io::Result<()> {
         self.cpu_frame();
-        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        let (fw, fh) = self.frame_size();
+        let mut out = format!("P6\n{} {}\n255\n", fw, fh).into_bytes();
         out.reserve(self.frame.len() * 3);
         for &p in &self.frame { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
         std::fs::write(path, out)
@@ -1362,18 +1549,28 @@ mod tests {
         assert_eq!(c.clipboard, text.as_bytes());
     }
 
+    fn apps() -> Vec<shell::App> {
+        ["term:Terminal", "demo:Demo"].iter().map(|s| {
+            let (id, label) = s.split_once(':').unwrap();
+            shell::App { id: id.into(), label: label.into(), argv: vec![format!("/gui/{}", id)], confirm: None }
+        }).collect()
+    }
+
     #[test]
-    fn taskbar_buttons_focus_minimise_and_restore() {
+    fn dock_items_focus_minimise_and_restore() {
         let mut c = Comp::new(800, 600);
         c.test_window(1, "one", 50, 60, 200, 100, |_, _| 0x111111);
         c.test_window(2, "two", 100, 120, 200, 100, |_, _| 0x222222);
         let (k1, k2) = ((usize::MAX, 1), (usize::MAX, 2));
-        let (b1, b2) = (c.panel.button(k1).unwrap(), c.panel.button(k2).unwrap());
-        assert!(b1.x < b2.x, "buttons in the order the windows came");
-        assert!(b1.y >= 600 - PANEL_H);
+        // The library, then a window of no known app each, in the order they came.
+        assert_eq!(c.shell.dock_items.len(), 3);
+        assert_eq!(c.shell.dock_items[1].windows, vec![k1]);
+        let (b1, b2) = (c.shell.dock_item(1).unwrap(), c.shell.dock_item(2).unwrap());
+        assert!(b1.x < b2.x);
+        assert!(b1.bottom() <= 600 && b1.y >= 600 - DOCK_RESERVE);
         assert_eq!(c.focus, Some(k2));
 
-        // The focused window's button minimises it; focus goes to the other.
+        // The focused window's item minimises it; focus goes to the other.
         click(&mut c, b2);
         assert!(c.windows[c.win(k2).unwrap()].minimized);
         assert_eq!(c.focus, Some(k1));
@@ -1385,7 +1582,7 @@ mod tests {
         click(&mut c, b2);
         assert!(!c.windows[c.win(k2).unwrap()].minimized);
         assert_eq!((c.focus, top_shown(&c)), (Some(k2), Some(2)));
-        // Another window's button raises and focuses it.
+        // Another window's item raises and focuses it.
         click(&mut c, b1);
         assert_eq!((c.focus, top_shown(&c)), (Some(k1), Some(1)));
         // Both minimised: nothing has focus; Alt+Tab brings one back.
@@ -1397,84 +1594,159 @@ mod tests {
         c.input(Input::Key { code: keymap::KEY_TAB, value: 0 });
         c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
         assert!(c.focus.is_some() && top_shown(&c).is_some());
-        // A closed window's button goes.
+        // A closed window's item goes.
         c.test_destroy(1);
-        assert!(c.panel.button(k1).is_none() && c.panel.button(k2).is_some());
+        assert_eq!(c.shell.dock_items.len(), 2);
+        assert_eq!(c.shell.dock_items[1].windows, vec![k2]);
     }
 
     #[test]
-    fn launcher_menu() {
+    fn dock_app_starts_it_then_cycles_its_windows() {
         let mut c = Comp::new(800, 600);
-        c.panel.apps = vec![
-            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()], ..Default::default() },
-            crate::panel::App { label: "Demo".into(), argv: vec!["/gui/demo".into()], ..Default::default() },
-        ];
-        let launcher = c.panel.launcher();
-        click(&mut c, launcher);
-        assert!(c.panel.menu_open());
-        let e = c.panel.entry(1).unwrap();
-        // Hovering an entry; the menu is over the desktop, not a window.
+        c.set_apps(apps(), Vec::new());
+        // Library, Terminal (pinned); Demo is only in the library.
+        let labels: Vec<_> = c.shell.dock_items.iter().map(|d| d.label.clone()).collect();
+        assert_eq!(labels, ["Applications", "Terminal"]);
+        let term = c.shell.dock_item(1).unwrap();
+        click(&mut c, term);
+        assert_eq!(c.launch, vec![vec!["/gui/term".to_string()]]);
+        // Two terminal windows: both on the Terminal item.
+        let f = Fake::new(&mut c);
+        f.req(&mut c, Request::Hello { version: proto::VERSION, name: "term".into() }, &[]);
+        for id in [1, 2] {
+            f.req(&mut c, Request::CreateWindow { id, width: 200, height: 100, title: "bash".into() }, &[]);
+            f.attach_commit(&mut c, id, 200, 100);
+        }
+        assert_eq!(c.shell.dock_items.len(), 2);
+        assert_eq!(c.shell.dock_items[1].windows.len(), 2);
+        let k = |id| (f.key, id);
+        assert_eq!(c.focus, Some(k(2)));
+        // A click goes on to the next of them, round and round; nothing more starts.
+        click(&mut c, term);
+        assert_eq!(c.focus, Some(k(1)));
+        click(&mut c, term);
+        assert_eq!(c.focus, Some(k(2)));
+        assert_eq!(c.launch.len(), 1);
+    }
+
+    #[test]
+    fn app_library() {
+        let mut c = Comp::new(800, 600);
+        c.set_apps(apps(), Vec::new());
+        let b = c.shell.apps_button();
+        click(&mut c, b);
+        assert!(c.shell.library_open());
+        let e = c.shell.lib_entry(1).unwrap();
+        // Hovering an entry; the library is over the desktop, not a window.
         c.input(Input::MoveTo { x: e.x + 5, y: e.y + 5 });
-        assert_eq!(c.panel.hover, Some(Item::Entry(1)));
+        assert_eq!(c.shell.hover, Some(Item::LibEntry(1)));
         click(&mut c, e);
         assert_eq!(c.launch, vec![vec!["/gui/demo".to_string()]]);
-        assert!(!c.panel.menu_open());
+        assert!(!c.shell.library_open());
         // A click elsewhere closes it; so do Esc and Super again.
-        click(&mut c, launcher);
-        click(&mut c, Rect::new(400, 200, 1, 1));
-        assert!(!c.panel.menu_open());
-        c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 1 });
-        c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 0 });
-        assert!(c.panel.menu_open());
+        click(&mut c, b);
+        click(&mut c, Rect::new(5, 300, 1, 1));
+        assert!(!c.shell.library_open());
+        let key = |c: &mut Comp, code| { c.input(Input::Key { code, value: 1 }); c.input(Input::Key { code, value: 0 }); };
+        key(&mut c, keymap::KEY_LEFTMETA);
+        assert!(c.shell.library_open());
+        key(&mut c, keymap::KEY_ESC);
+        assert!(!c.shell.library_open());
+        // Typing searches; Enter starts the first match.
+        key(&mut c, keymap::KEY_LEFTMETA);
+        for ch in "ter".chars() { key(&mut c, keymap::key_for(ch).unwrap().0); }
+        assert_eq!(c.shell.query, "ter");
+        key(&mut c, keymap::KEY_ENTER);
+        assert!(!c.shell.library_open());
+        assert_eq!(c.launch.last().unwrap(), &vec!["/gui/term".to_string()]);
+        assert_eq!(c.launch.len(), 2);
+    }
+
+    #[test]
+    fn wallpaper_picker() {
+        use shell::wallpaper::Choice;
+        let mut c = Comp::new(800, 600);
+        let mut list = apps();
+        list.push(shell::App { id: "wallpaper".into(), label: "Wallpaper".into(), argv: Vec::new(), confirm: None });
+        c.set_apps(list, Vec::new());
+        c.set_ui_scale(2);
+        assert_eq!((c.bg_w, c.bg_h), (1600, 1200), "the wallpaper is drawn at the screen's resolution");
+        let before = c.bg.clone();
+        // A right click on the desktop opens the picker; it starts with the built-in ones.
+        c.input(Input::MoveTo { x: 700, y: 300 });
+        c.input(Input::Button { code: proto::BTN_RIGHT, pressed: true });
+        c.input(Input::Button { code: proto::BTN_RIGHT, pressed: false });
+        assert!(c.shell.walls_open());
+        assert_eq!(c.shell.wall_list[1], Choice::Builtin(1));
+        // Thumbnails arrive from their thread.
+        let t0 = std::time::Instant::now();
+        while c.shell.walls_loading() && t0.elapsed().as_secs() < 60 { c.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!(!c.shell.walls_loading());
+        // Clicking one puts it up (drawn on another thread) and keeps the picker open.
+        let e = c.shell.wall_entry(1).unwrap();
+        click(&mut c, e);
+        assert!(c.shell.walls_open());
+        assert_eq!(c.shell.wallpaper, Choice::Builtin(1));
+        while c.bg_rx.is_some() && t0.elapsed().as_secs() < 60 { c.tick(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert_eq!(c.wallpaper, Choice::Builtin(1));
+        assert_ne!(c.bg, before);
+        assert_eq!(shell::wallpaper::saved(), Choice::Builtin(1));
+        // Esc closes it; so does the Wallpaper entry in the library open it.
         c.input(Input::Key { code: keymap::KEY_ESC, value: 1 });
         c.input(Input::Key { code: keymap::KEY_ESC, value: 0 });
-        assert!(!c.panel.menu_open());
-        assert_eq!(c.launch.len(), 1);
+        assert!(!c.shell.walls_open());
+        let i = c.shell.apps.iter().position(|a| a.id == "wallpaper").unwrap();
+        c.launch_app(i);
+        assert!(c.shell.walls_open());
+        assert!(c.launch.is_empty());
+        // A picture that can't be read leaves the wallpaper as it was.
+        c.set_wallpaper(Choice::File("/nonexistent.png".into()), false, true);
+        assert_eq!(c.wallpaper, Choice::Builtin(1));
+        assert_eq!(c.shell.wallpaper, Choice::Builtin(1));
     }
 
     #[test]
     fn shut_down_needs_a_second_click() {
         let mut c = Comp::new(800, 600);
-        c.panel.apps = vec![
-            crate::panel::App { label: "Terminal".into(), argv: vec!["/gui/term".into()], ..Default::default() },
-            crate::panel::App { label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
-                confirm: Some("Click again to shut down".into()), sep: true },
-        ];
-        let launcher = c.panel.launcher();
-        click(&mut c, launcher);
-        let e = c.panel.entry(1).unwrap();
+        c.set_apps(apps(), vec![shell::App { id: "poweroff".into(), label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
+            confirm: Some("Click again to shut down".into()) }]);
+        let pb = c.shell.power_button();
+        assert!(!pb.is_empty());
+        click(&mut c, pb);
+        assert!(c.shell.popup_open());
+        let e = c.shell.popup_entry(0);
         click(&mut c, e);
         // Asked, not run; the menu stays open.
-        assert!(c.launch.is_empty() && c.panel.menu_open());
-        assert_eq!(c.panel.armed, Some(1));
+        assert!(c.launch.is_empty() && c.shell.popup_open());
+        assert_eq!(c.shell.armed, Some(0));
         click(&mut c, e);
         assert_eq!(c.launch, vec![vec!["/bin/poweroff".to_string()]]);
-        assert!(!c.panel.menu_open());
+        assert!(!c.shell.popup_open());
         // Closing the menu forgets the first click.
-        click(&mut c, launcher);
+        click(&mut c, pb);
         click(&mut c, e);
         c.input(Input::Key { code: keymap::KEY_ESC, value: 1 });
         c.input(Input::Key { code: keymap::KEY_ESC, value: 0 });
-        click(&mut c, launcher);
-        assert_eq!(c.panel.armed, None);
+        click(&mut c, pb);
+        assert_eq!(c.shell.armed, None);
         click(&mut c, e);
         assert_eq!(c.launch.len(), 1);
     }
 
     #[test]
-    fn new_windows_and_moves_stay_above_the_taskbar() {
+    fn new_windows_and_moves_stay_between_the_bars() {
         let mut c = Comp::new(800, 600);
         let f = Fake::new(&mut c);
         f.req(&mut c, Request::CreateWindow { id: 1, width: 300, height: 560, title: "tall".into() }, &[]);
         f.attach_commit(&mut c, 1, 300, 560);
         let r = content(&c, 1);
-        assert!(r.y - TITLE >= 0);
-        // Dragging the title bar down stops with it above the taskbar.
+        assert!(r.y - TITLE >= TOP_H);
+        // Dragging the title bar down stops with it above the dock.
         c.input(Input::MoveTo { x: r.x + 20, y: r.y - 10 });
         c.input(Input::Button { code: proto::BTN_LEFT, pressed: true });
         c.input(Input::MoveTo { x: r.x + 20, y: 599 });
         c.input(Input::Button { code: proto::BTN_LEFT, pressed: false });
-        assert!(content(&c, 1).y <= 600 - PANEL_H);
+        assert!(content(&c, 1).y <= 600 - DOCK_RESERVE);
     }
 
     #[test]
@@ -1562,34 +1834,34 @@ mod tests {
         let shot = |c: &mut Comp| c.cpu_frame().to_vec();
 
         // Fullscreen: moved to the corner, undecorated, at once; the client is asked
-        // for the screen; the taskbar goes.
+        // for the screen; the top bar and dock go.
         f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_FULLSCREEN }, &[]);
         assert_eq!(states(&f), vec![(800, 600, proto::STATE_FULLSCREEN)]);
         assert_eq!(c.windows[0].frame(), Rect::new(0, 0, 200, 100));
         f.attach_commit(&mut c, 1, 800, 600);
         assert_eq!(c.windows[0].frame(), c.screen());
-        assert!(!c.panel_shown());
-        assert!(!c.scene().layers.iter().any(|l| l.id == PANEL_LAYER));
-        assert!(shot(&mut c)[599 * 800 + 400] == 0x123456, "the window covers the taskbar");
-        // A click where the taskbar was goes to the window.
+        assert!(!c.bars_shown());
+        assert!(!c.scene().layers.iter().any(|l| l.id == SHELL_LAYER));
+        assert!(shot(&mut c)[599 * 800 + 400] == 0x123456, "the window covers the dock");
+        // A click where the dock was goes to the window.
         assert_eq!(c.window_at(400, 590).map(|(_, h)| h), Some(Hit::Content));
 
-        // Back to normal: the old place and size, the taskbar back.
+        // Back to normal: the old place and size, the bars back.
         f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_NORMAL }, &[]);
         assert_eq!(states(&f), vec![(200, 100, 0)]);
         f.attach_commit(&mut c, 1, 200, 100);
         assert_eq!(content(&c, 1), r0);
-        assert!(c.panel_shown());
-        assert!(c.scene().layers.iter().any(|l| l.id == PANEL_LAYER));
+        assert!(c.bars_shown());
+        assert!(c.scene().layers.iter().any(|l| l.id == SHELL_LAYER));
 
-        // The maximise button: the screen above the taskbar, title bar kept.
+        // The maximise button: the screen between the bars, title bar kept.
         let mb = c.windows[0].max_button();
         click(&mut c, mb);
-        let max = Rect::new(BORDER, TITLE + BORDER, 800 - 2 * BORDER, 600 - PANEL_H - TITLE - 2 * BORDER);
+        let max = Rect::new(BORDER, TOP_H + TITLE + BORDER, 800 - 2 * BORDER, 600 - TOP_H - DOCK_RESERVE - TITLE - 2 * BORDER);
         assert_eq!(states(&f), vec![(max.w as u32, max.h as u32, proto::STATE_MAXIMIZED)]);
         f.attach_commit(&mut c, 1, max.w as u32, max.h as u32);
         assert_eq!(content(&c, 1), max);
-        assert_eq!(c.windows[0].frame().y, 0);
+        assert_eq!(c.windows[0].frame().y, TOP_H);
         // Its edges don't resize, its title bar doesn't move it.
         let fr = c.windows[0].frame();
         c.input(Input::MoveTo { x: fr.right() - 1, y: 300 });
@@ -1625,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_window_under_another_keeps_the_taskbar() {
+    fn fullscreen_window_under_another_keeps_the_bars() {
         let mut c = Comp::new(800, 600);
         let f = Fake::new(&mut c);
         for id in [1, 2] {
@@ -1634,18 +1906,18 @@ mod tests {
         }
         f.req(&mut c, Request::SetMode { id: 1, mode: proto::MODE_FULLSCREEN }, &[]);
         f.attach_commit(&mut c, 1, 800, 600);
-        assert!(!c.panel_shown());
-        // Alt+Tab to the other window: the taskbar is back.
+        assert!(!c.bars_shown());
+        // Alt+Tab to the other window: the bars are back.
         c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 1 });
         c.input(Input::Key { code: keymap::KEY_TAB, value: 1 });
         c.input(Input::Key { code: keymap::KEY_LEFTALT, value: 0 });
         assert_eq!(top_shown(&c), Some(2));
-        assert!(c.panel_shown());
-        // The launcher menu shows over a fullscreen window.
+        assert!(c.bars_shown());
+        // The app library shows over a fullscreen window.
         f.req(&mut c, Request::SetMode { id: 2, mode: proto::MODE_MINIMIZED }, &[]);
-        assert!(!c.panel_shown());
+        assert!(!c.bars_shown());
         c.input(Input::Key { code: keymap::KEY_LEFTMETA, value: 1 });
-        assert!(c.panel.menu_open() && c.panel_shown());
+        assert!(c.shell.library_open() && c.bars_shown());
     }
 
     #[test]

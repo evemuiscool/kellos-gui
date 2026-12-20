@@ -8,8 +8,8 @@
 #                                           resize by the window's corner
 #   GUI_APP=boot tools/qemu-kellos.sh       boot straight into the GUI (gui-autostart.sh),
 #                                           Ctrl+Alt+T, then back to the console
-#   GUI_APP=taskbar tools/qemu-kellos.sh    boot into the GUI, start Demo from the
-#                                           launcher menu, minimise and restore it
+#   GUI_APP=shell tools/qemu-kellos.sh      boot into the GUI, start Demo from the app
+#                                           library, minimise and restore it from the dock
 #
 # Output: target/qemu/shot*.png and target/qemu/serial.log. The binaries go to /disk/gui
 # on a copy of kellos's disk.img (target/qemu/disk.img); kellos's own is not touched.
@@ -25,7 +25,8 @@ rm -f "$out"/shot*.p?m "$out"/shot*.png
 (cd "$os" && cargo build -q 2>/dev/null)
 # The disk: a copy of kellos's, with the GUI on it.
 cp "$os/disk.img" "$out/disk.img"
-if [ "${GUI_APP:-demo}" = boot ] || [ "${GUI_APP:-demo}" = taskbar ]; then tools/install-kellos.sh "$out/disk.img" >/dev/null
+if [ "${GUI_APP:-demo}" = taskbar ]; then GUI_APP=shell; fi
+if [ "${GUI_APP:-demo}" = boot ] || [ "${GUI_APP:-demo}" = shell ]; then tools/install-kellos.sh "$out/disk.img" >/dev/null
 else tools/install-kellos.sh --no-autostart "$out/disk.img" >/dev/null; fi
 
 mon=$out/mon.sock
@@ -75,20 +76,22 @@ if [ "${GUI_APP:-demo}" = boot ]; then
     shot shot3-console
     exit 0
 fi
-if [ "${GUI_APP:-demo}" = taskbar ]; then
-    # Booted into the GUI (one terminal). The PS/2 mouse from the middle (640,400) to
-    # the launcher (40,784), click: the menu.
+if [ "${GUI_APP:-demo}" = shell ]; then
+    # Booted into the GUI (one terminal), 1280x800. The PS/2 mouse from the middle
+    # (640,400) to Applications in the top bar (52,16), click: the app library.
     sleep 6
-    for _ in 1 2 3 4 5 6; do m "mouse_move -100 64"; sleep 0.1; done
+    for _ in 1 2 3 4 5 6; do m "mouse_move -98 -64"; sleep 0.1; done
     sleep 0.5
     m "mouse_button 1"; sleep 0.2; m "mouse_button 0"; sleep 1
-    # Up to its second entry, Demo (~60,746), hovered.
-    m "mouse_move 20 -38"; sleep 1
-    shot shot1-menu
+    # Its first entry, Demo (centre 232,200), hovered.
+    m "mouse_move 90 92"; sleep 0.1; m "mouse_move 90 92"; sleep 1
+    shot shot1-library
     m "mouse_button 1"; sleep 0.2; m "mouse_button 0"; sleep 4
     shot shot2-demo
-    # The demo's taskbar button (the second, ~430,784) while it has focus: minimised.
-    m "mouse_move 370 38"; sleep 0.5
+    # Demo's own item, last in the dock after the library and the pinned Terminal,
+    # Files, Text Editor and Firefox (centre 787,762): it has focus, so minimised.
+    for _ in 1 2 3 4 5; do m "mouse_move 111 112"; sleep 0.1; done
+    m "mouse_move 0 2"; sleep 0.5
     m "mouse_button 1"; sleep 0.2; m "mouse_button 0"; sleep 1.5
     shot shot3-minimised
     # Again: back.

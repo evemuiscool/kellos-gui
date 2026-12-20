@@ -15,3 +15,10 @@ gfx.workspace = true
 winit = { version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
 ash = "0.38"
+# The shell (top bar, dock, app library): anti-aliased shapes and TrueType text.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ab_glyph = "0.2"
+# Apps' own icons (Firefox's logo comes with Firefox).
+png = "0.18"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86"] }
+zune-core = { version = "0.5", default-features = false, features = ["std"] }

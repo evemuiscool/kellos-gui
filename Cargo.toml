@@ -13,5 +13,10 @@ proto = { path = "proto" }
 gfx = { path = "gfx" }
 client = { path = "client" }
 
+# Image decoding and drawing (png, zune-jpeg, tiny-skia) are slow unoptimised: the
+# wallpaper picker's thumbnails took seconds each in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 debug = 1

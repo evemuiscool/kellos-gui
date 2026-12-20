@@ -1,6 +1,10 @@
 //! The Linux way without a GPU driver: /dev/fb0 for the screen (kellos's boot
 //! framebuffer, in QEMU and on bare metal, or Linux from a text console), evdev for
 //! input (evdev.rs). The console goes to graphics mode while we run (console.rs).
+//!
+//! With a scale (default: the screen's height / 1080, so 2 at 4K) the desktop is that
+//! many times smaller than the screen: windows are shown enlarged, and the shell is
+//! drawn at the screen's own resolution (Comp renders frames scale times the desktop).
 use super::{console, evdev::Inputs, Backend};
 use crate::comp::Input;
 use gfx::Rect;
@@ -20,6 +24,8 @@ pub struct Fb {
     map_len: usize,
     width: i32,
     height: i32,
+    /// Screen pixels per desktop pixel.
+    scale: i32,
     line: usize,
     bpp: u32,
     /// Bit offsets of red, green, blue.
@@ -28,7 +34,7 @@ pub struct Fb {
 }
 
 impl Fb {
-    pub fn open(dev: &str) -> io::Result<Fb> {
+    pub fn open(dev: &str, scale: Option<u32>) -> io::Result<Fb> {
         let file = OpenOptions::new().read(true).write(true).open(dev)?;
         let (mut var, mut fix) = ([0u8; 160], [0u8; 80]);
         if unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_VSCREENINFO as _, var.as_mut_ptr()) } < 0
@@ -45,13 +51,22 @@ impl Fb {
         let map = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0) };
         if map == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
         console::graphics();
-        eprintln!("compositor: {} {}x{} {} bpp, rgb offsets {:?}", dev, width, height, bpp, rgb);
-        let fb = Fb { _file: file, map: map as *mut u8, map_len, width, height, line, bpp, rgb, inputs: Inputs::open() };
+        let scale = scale.map_or((height / 1080).max(1), |s| s as i32).clamp(1, 8);
+        eprintln!("compositor: {} {}x{} {} bpp, rgb offsets {:?}; desktop {}x{} at scale {}", dev, width, height, bpp, rgb,
+            width / scale, height / scale, scale);
+        let fb = Fb { _file: file, map: map as *mut u8, map_len, width, height, scale, line, bpp, rgb, inputs: Inputs::open() };
         Ok(fb)
     }
 
+    /// The frame's size: the desktop times the scale (a strip the scale doesn't divide
+    /// stays as it was).
+    fn frame_size(&self) -> (i32, i32) { (self.width / self.scale * self.scale, self.height / self.scale * self.scale) }
+
     fn put(&self, frame: &[u32], r: Rect) {
-        let w = self.width as usize;
+        let (fw, fh) = self.frame_size();
+        let r = r.intersect(&Rect::new(0, 0, fw, fh));
+        if r.is_empty() { return; }
+        let w = fw as usize;
         for y in r.y..r.bottom() {
             let src = &frame[y as usize * w + r.x as usize..y as usize * w + r.right() as usize];
             let row = unsafe { self.map.add(y as usize * self.line) };
@@ -95,7 +110,8 @@ impl Drop for Fb {
 }
 
 impl Backend for Fb {
-    fn size(&self) -> (i32, i32) { (self.width, self.height) }
+    fn size(&self) -> (i32, i32) { (self.width / self.scale, self.height / self.scale) }
+    fn ui_scale(&self) -> u32 { self.scale as u32 }
 
     fn present(&mut self, frame: &[u32], damage: &[Rect]) {
         for r in damage { self.put(frame, *r); }

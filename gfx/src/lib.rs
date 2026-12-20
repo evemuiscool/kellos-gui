@@ -77,6 +77,45 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Copy a `tw` x `th` texture over `dst`, stretched to fit (the texel under each
+    /// pixel's centre), alpha ignored.
+    pub fn copy_scaled(&mut self, dst: Rect, src: &[u32], tw: i32, th: i32) {
+        if (tw, th) == (dst.w, dst.h) { return self.blit(dst.x, dst.y, src, tw, th, tw as usize); }
+        let r = dst.intersect(&self.clip);
+        if r.is_empty() || tw <= 0 || th <= 0 { return; }
+        for y in r.y..r.bottom() {
+            let ty = ((2 * (y - dst.y) + 1) as i64 * th as i64 / (2 * dst.h as i64)) as usize;
+            let (row, srow) = (y as usize * self.stride, ty * tw as usize);
+            for x in r.x..r.right() {
+                let tx = ((2 * (x - dst.x) + 1) as i64 * tw as i64 / (2 * dst.w as i64)) as usize;
+                self.px[row + x as usize] = src[srow + tx] & 0xFF_FFFF;
+            }
+        }
+    }
+
+    /// Draw a `tw` x `th` texture of 0xAARRGGBB pixels (straight alpha) over `dst`,
+    /// stretched to fit by taking the texel under each pixel's centre (as the GPU
+    /// compositor does) and blending by its alpha.
+    pub fn blend_scaled(&mut self, dst: Rect, src: &[u32], tw: i32, th: i32) {
+        let r = dst.intersect(&self.clip);
+        if r.is_empty() || tw <= 0 || th <= 0 { return; }
+        let same = (tw, th) == (dst.w, dst.h);
+        for y in r.y..r.bottom() {
+            let ty = if same { (y - dst.y) as usize } else { ((2 * (y - dst.y) + 1) as i64 * th as i64 / (2 * dst.h as i64)) as usize };
+            let row = y as usize * self.stride;
+            for x in r.x..r.right() {
+                let tx = if same { (x - dst.x) as usize } else { ((2 * (x - dst.x) + 1) as i64 * tw as i64 / (2 * dst.w as i64)) as usize };
+                let s = src[ty * tw as usize + tx];
+                let a = s >> 24;
+                if a == 0 { continue; }
+                let d = &mut self.px[row + x as usize];
+                if a == 255 { *d = s & 0xFF_FFFF; continue; }
+                let mix = |sh: u32| (((s >> sh) & 0xFF) * a + ((*d >> sh) & 0xFF) * (255 - a) + 127) / 255;
+                *d = mix(16) << 16 | mix(8) << 8 | mix(0);
+            }
+        }
+    }
+
     /// A 1-bit-per-pixel bitmap (rows of `bytes_per_row`, MSB first): set bits get `c`.
     pub fn bitmap(&mut self, x: i32, y: i32, bits: &[u8], w: i32, h: i32, c: Color) {
         let bpr = (w as usize).div_ceil(8);

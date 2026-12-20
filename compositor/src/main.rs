@@ -2,24 +2,27 @@
 //!
 //!   compositor [--backend auto|vk|fb|headless|host] [--fb /dev/fb0] [--size WxH]
 //!              [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]...
-//!              [--terminal PROGRAM]
+//!              [--terminal PROGRAM] [--wallpaper FILE|builtin:NAME]
 //!   compositor --vk-list
 //!
 //! vk: Vulkan to the monitor (VK_KHR_display) at the largest mode or --mode, the
 //! desktop --scale times smaller (default mode height / 1080), evdev input.
-//! fb: /dev/fb0 and /dev/input/event*. auto (default): vk, else fb. headless: no screen
-//! (scripts, screenshots). host: a window on the host desktop (--features host).
+//! fb: /dev/fb0 and /dev/input/event*, the desktop --scale times smaller too (default
+//! screen height / 1080). auto (default): vk, else fb. headless: no screen (scripts,
+//! screenshots; --size is the screen, --scale default 1). host: a window on the host desktop (--features host).
 //! --vk-list prints the GPUs, displays and modes Vulkan sees and exits.
 //! --exec starts a client once the socket is up (repeatable). Clients find the socket
 //! through $GUI_SOCKET (set for the programs started here) or at /tmp/gui-0.
 //! Ctrl+Alt+T starts --terminal (default: `term` in the compositor's own directory).
-//! Ctrl+Alt+Backspace quits. The taskbar's launcher menu offers the other programs in
+//! --wallpaper: for this run (default: the one last picked, ~/.config/kellos/wallpaper;
+//! right-click the desktop to pick).
+//! Ctrl+Alt+Backspace quits. The dock and the app library offer the other programs in
 //! the compositor's directory (`term` as Terminal, `demo` as Demo).
 mod backend;
 mod comp;
 mod keymap;
-mod panel;
 mod script;
+mod shell;
 
 use backend::Backend;
 use comp::Comp;
@@ -27,16 +30,16 @@ use proto::Socket;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-struct Opts { backend: String, fb: String, size: (i32, i32), mode: Option<(u32, u32)>, scale: Option<u32>, script: Option<String>, exec: Vec<String>, terminal: Option<String> }
+struct Opts { backend: String, fb: String, size: (i32, i32), mode: Option<(u32, u32)>, scale: Option<u32>, script: Option<String>, exec: Vec<String>, terminal: Option<String>, wallpaper: Option<String> }
 
 fn usage() -> ! {
-    eprintln!("usage: compositor [--backend auto|vk|fb|headless|host] [--fb DEV] [--size WxH] [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]... [--terminal PROGRAM]");
+    eprintln!("usage: compositor [--backend auto|vk|fb|headless|host] [--fb DEV] [--size WxH] [--mode WxH] [--scale N] [--script FILE] [--exec PROGRAM]... [--terminal PROGRAM] [--wallpaper FILE|builtin:NAME]");
     eprintln!("       compositor --vk-list");
     std::process::exit(2);
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { backend: "auto".into(), fb: "/dev/fb0".into(), size: (1280, 800), mode: None, scale: None, script: None, exec: Vec::new(), terminal: None };
+    let mut o = Opts { backend: "auto".into(), fb: "/dev/fb0".into(), size: (1280, 800), mode: None, scale: None, script: None, exec: Vec::new(), terminal: None, wallpaper: None };
     let wxh = |v: String| -> (i32, i32) {
         let (w, h) = v.split_once('x').unwrap_or_else(|| usage());
         (w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage()))
@@ -57,16 +60,17 @@ fn parse() -> Opts {
             "--script" => o.script = Some(val()),
             "--exec" => o.exec.push(val()),
             "--terminal" => o.terminal = Some(val()),
+            "--wallpaper" => o.wallpaper = Some(val()),
             _ => usage(),
         }
     }
     o
 }
 
-/// The launcher menu: the executables beside the compositor (and --terminal).
-fn apps(terminal: Option<&str>) -> Vec<panel::App> {
+/// What the shell offers: the executables beside the compositor (and --terminal), and
+/// (on kellos) the power menu.
+fn apps(terminal: Option<&str>) -> (Vec<shell::App>, Vec<shell::App>) {
     let mut apps = Vec::new();
-    if let Some(t) = terminal { apps.push(panel::App { label: "Terminal".into(), argv: t.split_whitespace().map(String::from).collect(), ..Default::default() }); }
     let me = std::env::current_exe().ok();
     let dir = me.as_ref().and_then(|p| p.parent());
     let mut found: Vec<(String, String)> = dir.and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
@@ -79,21 +83,32 @@ fn apps(terminal: Option<&str>) -> Vec<panel::App> {
             (!skip).then(|| (name, p.to_string_lossy().into_owned()))
         }).collect();
     found.sort();
+    if let Some(t) = terminal {
+        let argv: Vec<String> = t.split_whitespace().map(String::from).collect();
+        let id = argv.first().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        apps.push(shell::App { id, label: "Terminal".into(), argv, confirm: None });
+    }
     for (name, path) in found {
         if terminal.is_some_and(|t| t.split_whitespace().next() == Some(path.as_str())) { continue; }
-        let label = match name.as_str() { "term" => "Terminal".to_string(), "demo" => "Demo".to_string(), "edit" => "Text Editor".to_string(), "files" => "Files".to_string(), "firefox" => "Firefox".to_string(), n => n.to_string() };
-        apps.push(panel::App { label, argv: vec![path], ..Default::default() });
+        let label = match name.as_str() {
+            "term" => "Terminal", "demo" => "Demo", "edit" => "Text Editor", "files" => "Files", "firefox" => "Firefox", "installer" => "Install Kellos", n => n,
+        }.to_string();
+        apps.push(shell::App { id: name, label, argv: vec![path], confirm: None });
     }
+    // The shell's own: opens the wallpaper picker (Comp::launch_app).
+    apps.push(shell::App { id: "wallpaper".into(), label: "Wallpaper".into(), argv: Vec::new(), confirm: None });
+    apps.sort_by_key(|a| a.label.to_lowercase());
     // On kellos: shut down and restart, the orderly way (BusyBox poweroff/reboot ask
     // init, which is the kernel: every program is asked to exit, disks are synced).
     // Not on another OS (host tests), where they'd mean that machine.
+    let mut power = Vec::new();
     if std::fs::read_to_string("/proc/version").is_ok_and(|v| v.starts_with("kellos")) {
-        apps.push(panel::App { label: "Restart".into(), argv: vec!["/bin/reboot".into()],
-            confirm: Some("Click again to restart".into()), sep: true });
-        apps.push(panel::App { label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
-            confirm: Some("Click again to shut down".into()), sep: false });
+        power.push(shell::App { id: "reboot".into(), label: "Restart".into(), argv: vec!["/bin/reboot".into()],
+            confirm: Some("Click again to restart".into()) });
+        power.push(shell::App { id: "poweroff".into(), label: "Shut Down".into(), argv: vec!["/bin/poweroff".into()],
+            confirm: Some("Click again to shut down".into()) });
     }
-    apps
+    (apps, power)
 }
 
 fn spawn(argv: &[String]) {
@@ -125,6 +140,9 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
     std::env::set_var("GUI_SOCKET", &path);
     let (w, h) = be.size();
     let mut comp = Comp::new(w, h);
+    // --wallpaper is for this run only; the picker saves what is chosen there.
+    comp.choose_wallpaper(o.wallpaper.as_deref().map_or_else(shell::wallpaper::saved, shell::wallpaper::Choice::parse));
+    comp.set_ui_scale(be.ui_scale() as i32);
     eprintln!("compositor: {}x{}, listening on {}", w, h, path);
     let mut script = match &o.script { Some(p) => Some(script::Script::load(p)?), None => None };
     // Ctrl+Alt+T's program: --terminal, else `term` beside this executable.
@@ -132,7 +150,8 @@ fn run(mut be: Box<dyn Backend>, o: Opts) -> std::io::Result<()> {
         let t = std::env::current_exe().ok()?.with_file_name("term");
         t.is_file().then(|| t.to_string_lossy().into_owned())
     });
-    comp.panel.apps = apps(terminal.as_deref());
+    let (list, power) = apps(terminal.as_deref());
+    comp.set_apps(list, power);
     for e in &o.exec { spawn(&e.split_whitespace().map(String::from).collect::<Vec<_>>()); }
     let mut inputs = Vec::new();
     let mut actions = Vec::new();
@@ -212,15 +231,16 @@ fn main() {
                 Ok(vk) => run(Box::new(vk), o),
                 Err(e) if o.backend == "auto" => {
                     eprintln!("compositor: no Vulkan display ({}), using {}", e, o.fb);
-                    backend::fb::Fb::open(&o.fb).and_then(|fb| run(Box::new(fb), o))
+                    backend::fb::Fb::open(&o.fb, o.scale).and_then(|fb| run(Box::new(fb), o))
                 }
                 Err(e) => Err(e),
             }
         }
-        "fb" => backend::fb::Fb::open(&o.fb).and_then(|fb| run(Box::new(fb), o)),
+        "fb" => backend::fb::Fb::open(&o.fb, o.scale).and_then(|fb| run(Box::new(fb), o)),
         "headless" => {
             let (w, h) = o.size;
-            run(Box::new(backend::headless::Headless { width: w, height: h }), o)
+            let scale = o.scale.unwrap_or(1) as i32;
+            run(Box::new(backend::headless::Headless { width: w, height: h, scale }), o)
         }
         #[cfg(feature = "host")]
         "host" => {

@@ -12,8 +12,10 @@
 //! then one render pass into the swapchain image draws each layer as a quad, scaled by
 //! an integer (--scale: a 3840x2160 mode shows a 1920x1080 desktop with sharp pixels,
 //! so the 8x16 font stays readable). The fragment shader fetches texels exactly, no
-//! filtering, so the result is bit for bit what the CPU compositor would draw (the test
-//! below checks that). Moving a window or the cursor uploads nothing. One frame in
+//! filtering, so the result is what the CPU compositor would draw, bit for bit but for
+//! the rounding of translucent shell pixels (the test below checks that). The shell's
+//! layers have textures `scale` times their size, so they are drawn at the monitor's
+//! own resolution. Moving a window or the cursor uploads nothing. One frame in
 //! flight; FIFO present, so frames are paced by vblank.
 //!
 //! The Vulkan loader (libvulkan.so.1) is opened at run time (dlopen), so the compositor
@@ -612,6 +614,7 @@ impl Backend for Vk {
     fn present(&mut self, _frame: &[u32], _damage: &[Rect]) {}
 
     fn composites(&self) -> bool { true }
+    fn ui_scale(&self) -> u32 { self.scale }
 
     fn present_scene(&mut self, scene: &Scene) {
         if let Err((what, r)) = unsafe { self.frame(scene) } {
@@ -708,12 +711,55 @@ mod tests {
                 let p = frame[((y / scale) * w + x / scale) as usize];
                 0xFF00_0000 | (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF)
             };
-            assert_eq!(px, want, "{}: scale {}, {}: pixel {},{}", name, scale, what, x, y);
+            // Where translucent shell layers are blended, a GPU may round a channel the
+            // other way (llvmpipe does): 1 either way is allowed.
+            let close = (0..4).all(|k| ((px >> (8 * k)) & 0xFF).abs_diff((want >> (8 * k)) & 0xFF) <= 1);
+            assert!(px == want || close, "{}: scale {}, {}: pixel {},{}: {:08x} != {:08x}", name, scale, what, x, y, px, want);
         }
     }
 
     fn pattern(seed: u32) -> impl Fn(i32, i32) -> u32 {
         move |x, y| ((x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B) ^ seed) >> 8
+    }
+
+    #[test]
+    fn shell_is_drawn_at_device_resolution() {
+        // At scale 2 the shell's textures are twice its size: each of their texels must
+        // land on one screen pixel (the top bar is opaque, so exactly).
+        unsafe {
+            let Ok(entry) = ash::Entry::load() else { eprintln!("no Vulkan loader, skipped"); return };
+            let instance = make_instance(&entry, &[]).unwrap();
+            for pdev in instance.enumerate_physical_devices().unwrap() {
+                let name = CStr::from_ptr(instance.get_physical_device_properties(pdev).device_name.as_ptr()).to_string_lossy().into_owned();
+                let fams = instance.get_physical_device_queue_family_properties(pdev);
+                let fam = fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).unwrap() as u32;
+                let (w, h, scale) = (300u32, 200u32, 2u32);
+                let mut gpu = Gpu::new(&instance, pdev, fam, &[], w, h, TARGET_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).unwrap();
+                let t = target(&gpu, scale);
+                let dw = t.extent.width as usize;
+                let mut comp = Comp::new(w as i32, h as i32);
+                comp.set_ui_scale(scale as i32);
+                let out = draw(&mut gpu, &t, &mut comp, scale);
+                let top = &comp.shell.top;
+                let (tw, th) = top.tex();
+                assert_eq!((tw as u32, th as u32), (w * scale, top.rect.h as u32 * scale));
+                let mut differ = 0;
+                for y in 0..th as usize {
+                    for x in 0..tw as usize {
+                        let p = top.px[y * tw as usize + x];
+                        let want = 0xFF00_0000 | (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF);
+                        if out[y * dw + x] != want { differ += 1; }
+                    }
+                }
+                assert_eq!(differ, 0, "{}: top bar pixels not drawn 1:1", name);
+                // And it has detail finer than a desktop pixel: text edges.
+                let fine = (0..th as usize).any(|y| (0..tw as usize - 1).step_by(2).any(|x| out[y * dw + x] != out[y * dw + x + 1]));
+                assert!(fine, "{}: top bar looks pixel-doubled", name);
+                drop_target(&gpu, t);
+                gpu.destroy();
+            }
+            instance.destroy_instance(None);
+        }
     }
 
     #[test]
@@ -749,8 +795,8 @@ mod tests {
                     comp.input(crate::comp::Input::MoveTo { x: w as i32 - 5, y: h as i32 - 3 });
                     let out = draw(&mut gpu, &t, &mut comp, scale);
                     check(&name, "after changes", &out, &mut comp, scale, dw);
-                    // Background, cursor, taskbar and the three windows.
-                    assert_eq!(gpu.textures.len(), 3 + 3, "{}: textures left over", name);
+                    // Background, cursor, top bar, dock and the three windows.
+                    assert_eq!(gpu.textures.len(), 4 + 3, "{}: textures left over", name);
 
                     // Nothing changed: drawing again must give the same frame.
                     let again = draw(&mut gpu, &t, &mut comp, scale);

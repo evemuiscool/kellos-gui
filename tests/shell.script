@@ -1,0 +1,21 @@
+# The shell: top bar, dock, tooltips, the app library and its search.
+spawn target/debug/term
+spawn target/debug/files
+wait_windows 2
+sleep 400
+move 1500 600
+screenshot target/shell/desktop.ppm
+# Hover the Terminal item in the dock (Library, Terminal, Files, Text Editor).
+move 932 1040
+sleep 100
+screenshot target/shell/dock-hover.ppm
+# Super opens the library; typing searches it.
+key 125
+sleep 100
+screenshot target/shell/library.ppm
+type te
+sleep 100
+screenshot target/shell/library-search.ppm
+key 1
+sleep 100
+quit

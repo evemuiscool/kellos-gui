@@ -15,10 +15,14 @@ pub mod host;
 pub trait Backend {
     /// Screen size in pixels.
     fn size(&self) -> (i32, i32);
-    /// Show `frame` (size() pixels, 0x00RRGGBB, no padding); only `damage` changed.
+    /// Show `frame` (size() times ui_scale() pixels, 0x00RRGGBB, no padding); only
+    /// `damage` (in frame pixels) changed.
     fn present(&mut self, frame: &[u32], damage: &[Rect]);
     /// The backend composites itself (a GPU): it gets present_scene, not present.
     fn composites(&self) -> bool { false }
+    /// Screen pixels per desktop pixel. The shell is drawn at the screen's own
+    /// resolution; a CPU backend then gets frames this many times the desktop's size.
+    fn ui_scale(&self) -> u32 { 1 }
     /// Show `scene` (only when composites()).
     fn present_scene(&mut self, _scene: &Scene) {}
     /// Descriptors to poll for input.

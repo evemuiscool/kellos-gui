@@ -9,7 +9,8 @@ proto/       wire protocol: one SOCK_SEQPACKET message per request/event, pixels
 gfx/         rectangles, a canvas, the Terminus 8x16 font
 client/      what apps use: Connection, Window, events, clipboard; ui.rs: buttons, labels,
              text fields, LineEdit (cursor, selection)
-compositor/  the display server: windows, decorations, focus, pointer, keyboard
+compositor/  the display server: windows, decorations, focus, pointer, keyboard; the
+             shell (top bar, dock, app library)
 apps/demo/   the first app
 apps/term/   terminal (kernel PTYs, xterm-ish VT, scrollback with wheel/Shift+PgUp/scrollbar,
              copy/paste)
@@ -44,8 +45,10 @@ texture; only changed rectangles are uploaded, and every frame draws them as qua
 scaled by an integer with exact texel fetches. Moving windows or the cursor uploads
 nothing. At 4K the desktop is 1920x1080 at scale 2. The Vulkan loader is opened at run
 time, so the compositor is a dynamically linked glibc binary; `cargo test -p compositor`
-checks on every Vulkan device the host has that the GPU draws exactly what the CPU
-compositor does. The shaders' SPIR-V is committed; `tools/build-shaders.sh` rebuilds it.
+checks on every Vulkan device the host has that the GPU draws what the CPU compositor
+does (exactly, but for rounding where translucent shell layers are blended). The shell
+(top bar, dock, app library) is drawn at the monitor's own resolution, so its text is
+sharp at 4K. The shaders' SPIR-V is committed; `tools/build-shaders.sh` rebuilds it.
 
 On kellos, in QEMU, fully automatic (installs to /disk/gui on a copy of its disk.img, types
 the command into its shell, clicks the PS/2 mouse, saves target/qemu/shot*.png):
@@ -91,14 +94,17 @@ Firefox works too).
 - Clipboard (text, any size, via memfd) ✅
 - Terminal copy/paste: mouse selection (word/URL, line), Ctrl+Shift+C/V, middle
   button, wrapped lines joined, bracketed paste, OSC 52 ✅
-- Taskbar: launcher menu, Restart / Shut Down (on kellos) ✅
+- Shell: top bar, dock, app library with search, sharp at 4K ✅
 - Wayland apps through wlbridge (wl_shm, subsurfaces, xdg-shell popups, seat,
   data device): GTK 3/4 apps and Firefox on the host ✅, on kellos ✅
 - Popups outside their window, client-side decorations without the native frame ❌
 - A fuller toolkit ❌
 
-The font is Terminus (SIL Open Font License, `gfx/font/OFL-Terminus.txt`).
+The fonts are Terminus (terminal and apps) and Noto Sans (the shell and title bars),
+both under the SIL Open Font License (`gfx/font/OFL-Terminus.txt`,
+`compositor/fonts/OFL-NotoSans.txt`).
 
 ## License
 
-GPL-2.0-only (`LICENSE`), except the Terminus font (SIL Open Font License).
+GPL-2.0-only (`LICENSE`), except the Terminus and Noto Sans fonts (SIL Open Font
+License).
