@@ -91,7 +91,7 @@ fn apps(terminal: Option<&str>) -> (Vec<shell::App>, Vec<shell::App>) {
     for (name, path) in found {
         if terminal.is_some_and(|t| t.split_whitespace().next() == Some(path.as_str())) { continue; }
         let label = match name.as_str() {
-            "term" => "Terminal", "demo" => "Demo", "edit" => "Text Editor", "files" => "Files", "firefox" => "Firefox", "installer" => "Install Kellos", n => n,
+            "term" => "Terminal", "demo" => "Demo", "edit" => "Text Editor", "files" => "Files", "firefox" => "Firefox", "steam" => "Steam", "installer" => "Install Kellos", n => n,
         }.to_string();
         apps.push(shell::App { id: name, label, argv: vec![path], confirm: None });
     }
